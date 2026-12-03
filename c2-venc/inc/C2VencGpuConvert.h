@@ -6,9 +6,10 @@
  * Vulkan compute, one dispatch per frame. The source gralloc buffer (linear or
  * UBWC) is imported as an AHardwareBuffer, which every Android Vulkan driver
  * must support and which leaves the UBWC layout to the driver; the Venus NV12
- * staging buffer is imported as a dma-buf. Works with Turnip and with the
- * Adreno blob; probe() says whether it works in this process, and the caller
- * falls back to the CPU otherwise.
+ * staging buffer is imported as a dma-buf. Needs
+ * VK_EXT_external_memory_dma_buf, which Turnip exposes and the Adreno blob does
+ * not; probe() says whether it works in this process, and the caller falls back
+ * to the CPU otherwise.
  *
  * Not thread-safe: one converter per thread, or external locking.
  */
@@ -35,7 +36,7 @@ public:
         const native_handle_t *handle;  // raw gralloc handle; cloned, not taken
         uint32_t width, height;
         uint32_t stride;                // pixels, as gralloc reports it
-        uint32_t format;                // HAL_PIXEL_FORMAT_RGBA_8888 / RGBX_8888
+        uint32_t format;                // HAL_PIXEL_FORMAT_RGBA/RGBX/BGRA_8888
         uint64_t usage;                 // gralloc usage the buffer was allocated with
     };
     struct Dst {

@@ -319,7 +319,7 @@ C2VencGpuConvert::SrcImg *C2VencGpuConvert::importSrc(const Src &src) {
         desc.width = src.width;
         desc.height = src.height;
         desc.layers = 1;
-        desc.format = src.format;  // HAL RGBA/RGBX_8888 == AHB R8G8B8A8/R8G8B8X8
+        desc.format = src.format;  // HAL RGBA/RGBX/BGRA_8888 == the AHB format values
         desc.usage = src.usage;
         desc.stride = src.stride;
         if (AHardwareBuffer_createFromHandle(&desc, src.handle,

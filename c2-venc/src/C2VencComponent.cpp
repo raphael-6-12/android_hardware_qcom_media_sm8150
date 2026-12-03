@@ -84,8 +84,11 @@ public:
         // SurfaceFlinger's UBWC RGBA is converted on the GPU. Otherwise, or
         // with persist.vendor.c2venc.ubwc=0, advertise CPU_READ: QTI gralloc
         // never allocates UBWC for CPU-readable buffers, so input stays linear
-        // and RGBA can still go through libyuv. persist.vendor.c2venc.gpu=0
-        // skips the GPU entirely (e.g. if the driver trips the seccomp policy).
+        // and RGBA can still go through libyuv. Camera UBWC NV12 would not need
+        // the GPU, but without it a UBWC RGBA screen recording could not be
+        // converted at all, so UBWC is tied to the GPU check.
+        // persist.vendor.c2venc.gpu=0 skips the GPU entirely (e.g. if the
+        // driver trips the seccomp policy).
         static const bool gpu = property_get_bool("persist.vendor.c2venc.gpu", true) &&
                                 C2VencGpuConvert::probe();
         const uint64_t inputUsage =
@@ -329,6 +332,7 @@ bool C2VencComponent::ensureStaging(uint32_t gw, uint32_t gh, uint32_t gfmt,
     switch (gfmt) {
         case HAL_PIXEL_FORMAT_RGBA_8888:
         case HAL_PIXEL_FORMAT_RGBX_8888:
+        case HAL_PIXEL_FORMAT_BGRA_8888:
             break;
         default:
             // NV12 (or anything else the ISP gives us) goes straight to the
@@ -959,14 +963,17 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
         if (!gpuDone) {
             // A GPU that worked at setup and fails now is not worth retrying
             // per frame; linear input can still use libyuv from now on.
-            ALOGE("GPU RGBA->NV12 failed%s", ubwc ? " on UBWC input" : "; using libyuv");
+            ALOGE("GPU RGB->NV12 failed%s", mRgbUbwc ? " on UBWC input" : "; using libyuv");
             mGpu.reset();
             mGpuFailed = true;
-            if (ubwc) {
-                std::lock_guard<std::mutex> lock(mLock); mInFlightCount--;
-                mSignalledError = true; work->result = C2_CORRUPTED; return;
-            }
         }
+    }
+    // libyuv reads linear RGB only: a UBWC frame without the GPU is an error,
+    // whichever way the GPU path was lost (setup, unwrap or a failed frame).
+    if (!mDirectGralloc && mConversionNeeded && !gpuDone && mRgbUbwc) {
+        ALOGE("UBWC RGB input without the GPU conversion");
+        std::lock_guard<std::mutex> lock(mLock); mInFlightCount--;
+        mSignalledError = true; work->result = C2_CORRUPTED; return;
     }
     if (mDirectGralloc) {
         // Venus reads the gralloc buffer itself; the engine takes fd, size and
@@ -1007,9 +1014,11 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
         }
         uint8_t *dstY = static_cast<uint8_t *>(mStageBase[stageIdx]);
         uint8_t *dstUV = dstY + (size_t)mStageYStride * mStageYScanlines;
-        const int rc = libyuv::ABGRToNV12(static_cast<const uint8_t *>(srcBase), srcStrideBytes,
-                                          dstY, (int)mStageYStride, dstUV, (int)mStageUvStride,
-                                          (int)mIntf->getWidth(), (int)mIntf->getHeight());
+        // libyuv names by word order: ABGR = bytes R,G,B,A; ARGB = bytes B,G,R,A.
+        const int rc = (mConvFmt == HAL_PIXEL_FORMAT_BGRA_8888 ? libyuv::ARGBToNV12
+                                                               : libyuv::ABGRToNV12)(
+                static_cast<const uint8_t *>(srcBase), srcStrideBytes, dstY, (int)mStageYStride,
+                dstUV, (int)mStageUvStride, (int)mIntf->getWidth(), (int)mIntf->getHeight());
         ion_unmap(submitFd, srcBase, srcSize);
         if (rc != 0) {
             ALOGE("libyuv ABGRToNV12 failed: %d", rc);
