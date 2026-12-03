@@ -39,6 +39,7 @@ struct Blit {
    int scaled[2];   // crop scaled to w, h before mirror/rotate
    uint32_t rot;    // content rotation, clockwise quarter turns
    bool mirrorH, mirrorV, filter;
+   bool noAlpha;    // treat source alpha as opaque (DISABLE_ALPHA / NO_PIXEL_ALPHA)
 };
 
 bool available();

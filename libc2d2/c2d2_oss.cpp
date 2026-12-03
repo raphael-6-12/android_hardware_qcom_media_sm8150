@@ -11,7 +11,10 @@
  * (the Venus decoder's 8- and 10-bit output: the QTI decoder converts every
  * frame for ByteBuffer clients) on the GPU only. Draws are synchronous, so flush/finish/wait are
  * no-ops. UBWC targets, macrotile, linear TP10/P010 and masks return
- * C2D_STATUS_NOT_SUPPORTED. Alpha blending is not implemented: every draw
+ * C2D_STATUS_NOT_SUPPORTED. The GPU path reproduces the blob's 2D engine
+ * (CSC matrices, chroma siting, alpha, sample positions); the libyuv fallback
+ * uses libyuv's own maths and scaling positions, so the two can differ by a
+ * few levels or a sub-pixel shift. Alpha blending is not implemented: every draw
  * copies, as with C2D_ALPHA_BLEND_NONE, which every known caller sets
  * (QC2C2DEngine, libc2dcolorconvert).
  *
@@ -22,11 +25,13 @@
 #define LOG_TAG "C2D2-OSS"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 
 #include <map>
 #include <mutex>
@@ -527,6 +532,8 @@ C2D_STATUS blit(const Surface &src, const Surface &dst, uint32_t target_config, 
       g.mirrorH = mh;
       g.mirrorV = mv;
       g.filter = filter != libyuv::kFilterNone;
+      g.noAlpha = (o.config_mask & C2D_NO_PIXEL_ALPHA_BIT) ||
+                  (src.kind == RGB && (src.rgb.format & C2D_FORMAT_DISABLE_ALPHA));
       if (c2dvk::blit(g))
          return C2D_STATUS_OK;
    }
@@ -742,7 +749,14 @@ EXPORT C2D_STATUS c2dMapAddr(int mem_fd, void *hostptr, uint32 len, uint32 offse
       return C2D_STATUS_INVALID_PARAM;
    uint8_t *a = (uint8_t *)hostptr + offset;
    std::lock_guard<std::mutex> l(gLock);
-   gMappings[(uintptr_t)a].push_back({mem_fd, len, offset});
+   /* Our own fd: unmap may pop another user's entry for the same address
+    * (it carries no fd), and the caller may close its fd meanwhile; one
+    * address maps one buffer at a time, so any entry's dup stays right.
+    */
+   int fd = fcntl(mem_fd, F_DUPFD_CLOEXEC, 0);
+   if (fd < 0)
+      return C2D_STATUS_INVALID_PARAM;
+   gMappings[(uintptr_t)a].push_back({fd, len, offset});
    *gpuaddr = a;
    if (tracing())
       ALOGI("map fd %d host %p len %u offset %u -> %p", mem_fd, hostptr, len, offset, a);
@@ -754,6 +768,7 @@ EXPORT C2D_STATUS c2dUnMapAddr(void *gpuaddr)
    std::lock_guard<std::mutex> l(gLock);
    auto it = gMappings.find((uintptr_t)gpuaddr);
    if (it != gMappings.end()) {
+      close(it->second.back().fd);
       it->second.pop_back();
       if (it->second.empty())
          gMappings.erase(it);

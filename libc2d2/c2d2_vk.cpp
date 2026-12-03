@@ -48,7 +48,7 @@ static_assert(offsetof(Push, crop) == 48 && offsetof(Push, place) == 96 &&
 
 enum Flags : uint32_t {
    SRC_FULL = 1, DST_FULL = 2, SRC_SWAP = 4, DST_SWAP = 8, FILTER = 16, MIRROR_H = 32,
-   MIRROR_V = 64,
+   MIRROR_V = 64, SRC_OPAQUE = 128,
 };
 
 #define VK_CHECK(x)                          \
@@ -581,6 +581,14 @@ bool blit(const Blit &b)
    if (!available() || b.dst.ubwc || (b.src.ubwc && b.src.fmt != NV12 && b.src.fmt != TP10) ||
        (b.src.fmt == TP10 && (!b.src.ubwc || g.ubwc[1].pipeline == VK_NULL_HANDLE)))
       return false;
+   // Turnip can only tell TP10 from P010 UBWC by a pitch below 2 bytes per
+   // pixel; at widths where Venus pads TP10 that far (<= 128, 193..256) the
+   // two layouts are identical, and reading it as P010 would be garbage.
+   if (b.src.fmt == TP10 && b.src.stride[0] >= 2 * b.src.w) {
+      ALOGW("TP10 at width %u (pitch %u) is ambiguous with P010; not converting", b.src.w,
+            b.src.stride[0]);
+      return false;
+   }
    bool submitted;
    if (copyNv12(b, &submitted))
       return true;
@@ -626,7 +634,8 @@ bool blit(const Blit &b)
    pc.dstFmt = b.dst.fmt;
    pc.flags = (b.src.full ? SRC_FULL : 0) | (b.dst.full ? DST_FULL : 0) |
               (b.src.swap ? SRC_SWAP : 0) | (b.dst.swap ? DST_SWAP : 0) |
-              (b.filter ? FILTER : 0) | (b.mirrorH ? MIRROR_H : 0) | (b.mirrorV ? MIRROR_V : 0);
+              (b.filter ? FILTER : 0) | (b.mirrorH ? MIRROR_H : 0) | (b.mirrorV ? MIRROR_V : 0) |
+              (b.noAlpha ? SRC_OPAQUE : 0);
    pc.rot = b.rot & 3;
    memcpy(pc.srcOff, b.src.off, sizeof(pc.srcOff));
    memcpy(pc.srcStride, b.src.stride, sizeof(pc.srcStride));

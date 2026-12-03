@@ -29,7 +29,7 @@ const uint RGBA = 0u, RGB565 = 1u, NV12 = 2u, NV21 = 3u, I420 = 4u, YV12 = 5u, U
            YUYV = 7u;
 // flags
 const uint SRC_FULL = 1u, DST_FULL = 2u, SRC_SWAP = 4u, DST_SWAP = 8u, FILTER = 16u,
-           MIRROR_H = 32u, MIRROR_V = 64u;
+           MIRROR_H = 32u, MIRROR_V = 64u, SRC_OPAQUE = 128u;
 
 layout(push_constant) uniform P {
     uint srcFmt, dstFmt, flags, rot;  // rot: content rotation, clockwise quarter turns
@@ -63,7 +63,9 @@ vec4 fetch(ivec2 t) {
         // C2D 8888_RGBA is packed R-high: bytes A,B,G,R; SWAP_ENDIANNESS gives R,G,B,A.
         vec4 c = (p.flags & SRC_SWAP) != 0u ? vec4(rd(o), rd(o + 1u), rd(o + 2u), rd(o + 3u))
                                             : vec4(rd(o + 3u), rd(o + 2u), rd(o + 1u), rd(o));
-        // The blob outputs fully transparent pixels as 0 (colour included).
+        // Alpha ignored (RGBX, NO_PIXEL_ALPHA): opaque. Otherwise the blob
+        // outputs fully transparent pixels as 0 (colour included).
+        if ((p.flags & SRC_OPAQUE) != 0u) return vec4(c.rgb, 255.0);
         return c.a == 0.0 ? vec4(0.0) : c;
     }
     if (f == RGB565) {

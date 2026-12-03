@@ -7,3 +7,11 @@ _llseek: 1
 sysinfo: 1
 getcwd: 1
 getdents64: 1
+
+# The open-source libC2D2 (libc2d2/) converts on the GPU through Vulkan;
+# Turnip sets its worker threads' scheduling policy (SIGSYS otherwise).
+sched_setscheduler: 1
+sched_getscheduler: 1
+sched_setparam: 1
+sched_getparam: 1
+sched_getaffinity: 1
