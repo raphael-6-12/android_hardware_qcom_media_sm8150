@@ -24,6 +24,7 @@
 #include <SimpleC2Component.h>
 #include <SimpleC2Interface.h>
 
+#include "C2VencGpuConvert.h"
 #include "C2VencHost.h"
 
 class venc_dev;
@@ -92,11 +93,12 @@ private:
     // composited surface) hands us HAL_PIXEL_FORMAT_RGBA_8888; the encoder only
     // takes NV12 and the driver answers raw RGBA with EINVAL on qbuf.
     //
-    // Converted on the CPU with libyuv, exactly as AOSP's own C2SoftAvcEnc does
-    // for TYPE_RGBA input (C2SoftAvcEnc.cpp:1551). NOT with C2D: the QTI blob's
-    // C2D blit fails on this device (changes.md sec 41) and the open-source
-    // C2DColorConverter hangs inside convertC2D() (sec 47). Two independent
-    // implementations failing is enough to route around that subsystem.
+    // The Venus firmware (VIDEO.IR.1.2) has no RGB input, so RGBA is converted
+    // to NV12 first: on the GPU (C2VencGpuConvert, Vulkan compute: the stock C2D
+    // design without C2D, which fails on this device: changes.md sec 41/47)
+    // when the Vulkan driver can import dma-bufs, else on the CPU with libyuv, as AOSP's C2SoftAvcEnc
+    // does for TYPE_RGBA input. libyuv cannot read UBWC, so UBWC RGBA needs
+    // the GPU.
     bool ensureStaging(uint32_t gw, uint32_t gh, uint32_t gfmt, uint32_t gstride);
     bool allocStaging();
     void releaseStaging();
@@ -105,11 +107,10 @@ private:
     // or NV21) is repacked into the staging buffers.
     bool checkYuvLayout(const C2ConstGraphicBlock &block);
 
-    // UBWC input (RGBA from SurfaceFlinger, NV12 from the camera) goes to
-    // Venus as-is: the engine runs in metadata mode and reads the gralloc
-    // handle on the first frame to pick RGBA8888_UBWC / NV12_UBWC, the colour
-    // space and the buffer size (venc_empty_buf, GrallocSource branch). Venus
-    // does the RGB->YUV conversion itself, as on stock.
+    // UBWC NV12 (camera) goes to Venus as-is: the engine runs in metadata mode
+    // and reads the gralloc handle on the first frame to pick NV12_UBWC, the
+    // colour space and the buffer size (venc_empty_buf, GrallocSource branch).
+    // UBWC RGBA goes through the GPU conversion.
     void chooseInputPath(const C2Handle *inHandle);
     void releaseInHandle(uint32_t slot);
     void releaseInHandles();
@@ -129,6 +130,11 @@ private:
     uint32_t mStageSize;
     uint32_t mStageYStride, mStageYScanlines, mStageUvStride;
     uint32_t mConvGw, mConvGh, mConvFmt, mConvStride;
+    uint64_t mConvUsage;
+    bool gpuConvert(const C2Handle *inHandle, int dstFd, bool *srcUbwc);
+    std::unique_ptr<C2VencGpuConvert> mGpu;  // created and used on the work thread
+    bool mGpuFailed;
+    bool mRgbUbwc;  // libyuv cannot read it
 
     std::mutex mLock;
     std::condition_variable mCv;

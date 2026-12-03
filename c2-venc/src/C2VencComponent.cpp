@@ -77,16 +77,22 @@ public:
         noTimeStretch();
         setDerivedInstance(this);
 
-        // Input buffers: ask gralloc for UBWC, which Venus reads directly
-        // (screen recording composes into UBWC RGBA, the camera fills UBWC
-        // NV12), as the QTI encoder does on stock. With
-        // persist.vendor.c2venc.ubwc=0 advertise CPU_READ instead: QTI gralloc
+        // Input buffers: when this process's Vulkan driver can do the
+        // RGBA->NV12 conversion (Turnip; the Adreno blob lacks dma-buf import),
+        // ask gralloc for UBWC as the QTI
+        // encoder does on stock: the camera's UBWC NV12 goes to Venus as-is and
+        // SurfaceFlinger's UBWC RGBA is converted on the GPU. Otherwise, or
+        // with persist.vendor.c2venc.ubwc=0, advertise CPU_READ: QTI gralloc
         // never allocates UBWC for CPU-readable buffers, so input stays linear
-        // and RGBA goes through the libyuv staging path.
+        // and RGBA can still go through libyuv. persist.vendor.c2venc.gpu=0
+        // skips the GPU entirely (e.g. if the driver trips the seccomp policy).
+        static const bool gpu = property_get_bool("persist.vendor.c2venc.gpu", true) &&
+                                C2VencGpuConvert::probe();
         const uint64_t inputUsage =
                 (uint64_t)C2AndroidMemoryUsage::HW_CODEC_READ |
-                (property_get_bool("persist.vendor.c2venc.ubwc", true)
-                         ? (uint64_t)GRALLOC_USAGE_PRIVATE_ALLOC_UBWC
+                (gpu && property_get_bool("persist.vendor.c2venc.ubwc", true)
+                         ? (uint64_t)GRALLOC_USAGE_PRIVATE_ALLOC_UBWC |
+                                   (uint64_t)C2AndroidMemoryUsage::HW_TEXTURE_READ
                          : (uint64_t)C2MemoryUsage::CPU_READ);
         addParameter(DefineParam(mUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
                              .withConstValue(new C2StreamUsageTuning::input(0u, inputUsage))
@@ -247,7 +253,9 @@ C2VencComponent::C2VencComponent(const char *name, c2_node_id_t id,
       mConvSrcFormat(0),
       mStageSize(0),
       mStageYStride(0), mStageYScanlines(0), mStageUvStride(0),
-      mConvGw(0), mConvGh(0), mConvFmt(0), mConvStride(0),
+      mConvGw(0), mConvGh(0), mConvFmt(0), mConvStride(0), mConvUsage(0),
+      mGpuFailed(false),
+      mRgbUbwc(false),
       mOutputsSeeded(false),
       mInNext(0),
       mInFlightCount(0),
@@ -335,9 +343,20 @@ bool C2VencComponent::ensureStaging(uint32_t gw, uint32_t gh, uint32_t gfmt,
         return false;
     }
     mConvSrcFormat = gfmt;
-    ALOGI("libyuv staging enabled: RGBA %ux%u stride %u -> NV12 %ux%u "
+    if (!mGpu && !mGpuFailed && property_get_bool("persist.vendor.c2venc.gpu", true)) {
+        mGpu = std::make_unique<C2VencGpuConvert>();
+        if (!mGpu->init()) {
+            mGpu.reset();
+            mGpuFailed = true;
+        }
+    }
+    if (!mGpu && mRgbUbwc) {
+        ALOGE("UBWC RGBA input needs the GPU conversion, which is unavailable");
+        return false;
+    }
+    ALOGI("%s staging enabled: RGBA %ux%u stride %u -> NV12 %ux%u "
           "(ystride %u, yscan %u, uvstride %u), %zu x %u bytes",
-          gw, gh, gstride, mIntf->getWidth(), mIntf->getHeight(), mStageYStride,
+          mGpu ? "GPU" : "libyuv", gw, gh, gstride, mIntf->getWidth(), mIntf->getHeight(), mStageYStride,
           mStageYScanlines, mStageUvStride, mStageIon.size(), mStageSize);
     return true;
 }
@@ -448,14 +467,13 @@ void C2VencComponent::chooseInputPath(const C2Handle *inHandle) {
     native_handle_close(nh);
     native_handle_delete(nh);
 
-    // The engine's GrallocSource branch knows RGBA_8888 (not RGBX) and the
-    // NV12 variants; linear input keeps the existing staging/repack paths.
+    // Venus takes UBWC NV12 directly. Its firmware has no RGB input
+    // (RGBA8888_UBWC is a fatal error), so RGB always goes through staging;
+    // linear YUV keeps the existing repack path.
     const bool rgb = fmt == HAL_PIXEL_FORMAT_RGBA_8888 || fmt == HAL_PIXEL_FORMAT_RGBX_8888 ||
                      fmt == HAL_PIXEL_FORMAT_BGRA_8888;
-    mDirectGralloc = ubwc && (!rgb || fmt == HAL_PIXEL_FORMAT_RGBA_8888);
-    if (ubwc && !mDirectGralloc) {
-        ALOGE("UBWC input format 0x%x is not supported by the encoder", fmt);
-    }
+    mDirectGralloc = ubwc && !rgb;
+    mRgbUbwc = ubwc && rgb;
     if (mDirectGralloc) {
         std::lock_guard<std::mutex> lock(mLock);
         mInHandles.assign(mInBufCount, nullptr);
@@ -490,10 +508,41 @@ void C2VencComponent::releaseStaging() {
         }
         free_ion_memory(&mStageIon[i]);
     }
+    // Its cached imports reference the staging buffers.
+    mGpu.reset();
+    mGpuFailed = false;
     mStageIon.clear();
     mStageBase.clear();
     mStageSize = 0;
     mConversionNeeded = false;
+}
+
+// Converts the RGBA gralloc buffer behind inHandle into the Venus NV12
+// staging buffer dstFd. *srcUbwc tells the caller whether libyuv could take
+// over (it cannot read UBWC).
+bool C2VencComponent::gpuConvert(const C2Handle *inHandle, int dstFd, bool *srcUbwc) {
+    native_handle_t *nh = UnwrapNativeCodec2GrallocHandle(inHandle);
+    if (nh == nullptr || nh->numFds < 1) {
+        if (nh != nullptr) {
+            native_handle_close(nh);
+            native_handle_delete(nh);
+        }
+        return false;
+    }
+    const private_handle_t *ph = reinterpret_cast<const private_handle_t *>(nh);
+    *srcUbwc = ph->flags & (private_handle_t::PRIV_FLAGS_UBWC_ALIGNED |
+                            private_handle_t::PRIV_FLAGS_UBWC_ALIGNED_PI);
+    const C2VencGpuConvert::Src src = {
+            nh, mConvGw, mConvGh, mConvStride, mConvFmt, mConvUsage,
+    };
+    const C2VencGpuConvert::Dst dst = {
+            dstFd, mStageSize, mIntf->getWidth(), mIntf->getHeight(),
+            mStageYStride, mStageYScanlines, mStageUvStride,
+    };
+    const bool ok = mGpu->convert(src, dst);
+    native_handle_close(nh);
+    native_handle_delete(nh);
+    return ok;
 }
 
 c2_status_t C2VencComponent::configureEngine() {
@@ -858,6 +907,7 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
               gw, gh, gfmt, gstride, (unsigned long long)gusage, inHandle->numFds);
         mLoggedInputFormat = true;
         mConvGw = gw; mConvGh = gh; mConvFmt = gfmt; mConvStride = gstride;
+        mConvUsage = gusage;
     }
     if (!mInputPathChosen) {
         chooseInputPath(inHandle);
@@ -902,6 +952,22 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
 
     int submitFd = inHandle->data[0];
     const uint32_t stageIdx = mStageIon.empty() ? 0 : (in % mStageIon.size());
+    bool gpuDone = false;
+    if (!mDirectGralloc && mConversionNeeded && !mStageIon.empty() && mGpu) {
+        bool ubwc = false;
+        gpuDone = gpuConvert(inHandle, mStageIon[stageIdx].data_fd, &ubwc);
+        if (!gpuDone) {
+            // A GPU that worked at setup and fails now is not worth retrying
+            // per frame; linear input can still use libyuv from now on.
+            ALOGE("GPU RGBA->NV12 failed%s", ubwc ? " on UBWC input" : "; using libyuv");
+            mGpu.reset();
+            mGpuFailed = true;
+            if (ubwc) {
+                std::lock_guard<std::mutex> lock(mLock); mInFlightCount--;
+                mSignalledError = true; work->result = C2_CORRUPTED; return;
+            }
+        }
+    }
     if (mDirectGralloc) {
         // Venus reads the gralloc buffer itself; the engine takes fd, size and
         // format from the handle. The clone keeps the fds open until EBD.
@@ -926,6 +992,10 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
         inHdr->pBuffer = reinterpret_cast<OMX_U8 *>(&mInMeta[in]);
         inHdr->nFilledLen = sizeof(VideoGrallocMetadata);
         inHdr->nAllocLen = sizeof(VideoGrallocMetadata);
+    } else if (gpuDone) {
+        submitFd = mStageIon[stageIdx].data_fd;
+        inHdr->nFilledLen = mStageSize;
+        inHdr->nAllocLen = mStageSize;
     } else if (mConversionNeeded && !mStageIon.empty()) {
         const int srcStrideBytes = (int)(mConvStride * 4);
         const int srcSize = srcStrideBytes * (int)mConvGh;

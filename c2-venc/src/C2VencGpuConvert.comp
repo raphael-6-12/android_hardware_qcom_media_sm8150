@@ -1,0 +1,55 @@
+// RGBA -> Venus NV12 (BT.601 limited, libyuv ABGRToNV12's maths) for
+// C2VencGpuConvert. One invocation converts a 4x2 pixel block and writes whole
+// 32-bit words (4 Y bytes per row, U0 V0 U1 V1), so no 8-bit storage is needed.
+//
+// After editing, regenerate the embedded SPIR-V:
+//   glslangValidator -V --target-env vulkan1.1 --vn kC2VencGpuConvertSpv -o inc/C2VencGpuConvert.spv.h src/C2VencGpuConvert.comp
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D uSrc;
+layout(std430, binding = 1) writeonly buffer Dst { uint d[]; };
+
+layout(push_constant) uniform P {
+    ivec2 dstSize;   // encoded size; texels past it repeat the last row/column
+    uint yStride;    // bytes, multiple of 4
+    uint uvOffset;   // bytes, multiple of 4
+    uint uvStride;   // bytes, multiple of 4
+} p;
+
+vec3 px(ivec2 xy) {
+    return texelFetch(uSrc, min(xy, p.dstSize - 1), 0).rgb * 255.0;
+}
+
+uint luma(vec3 c) {
+    return uint((66.0 * c.r + 129.0 * c.g + 25.0 * c.b + 128.0) / 256.0 + 16.0);
+}
+
+uint chroma(vec3 c) {  // c: the 2x2 sum
+    c *= 0.25;
+    float u = (112.0 * c.b - 74.0 * c.g - 38.0 * c.r + 32896.0) / 256.0;
+    float v = (112.0 * c.r - 94.0 * c.g - 18.0 * c.b + 32896.0) / 256.0;
+    return uint(clamp(u, 0.0, 255.0)) | (uint(clamp(v, 0.0, 255.0)) << 8);
+}
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 2);
+    if (o.x >= p.dstSize.x || o.y >= p.dstSize.y) return;
+
+    vec3 a[4], b[4];
+    uint ya = 0u, yb = 0u;
+    for (int i = 0; i < 4; ++i) {
+        a[i] = px(o + ivec2(i, 0));
+        b[i] = px(o + ivec2(i, 1));
+        ya |= luma(a[i]) << (8 * i);
+        yb |= luma(b[i]) << (8 * i);
+    }
+    // Columns past the width land in the stride padding.
+    d[(uint(o.y) * p.yStride + uint(o.x)) / 4u] = ya;
+    if (o.y + 1 < p.dstSize.y)
+        d[(uint(o.y + 1) * p.yStride + uint(o.x)) / 4u] = yb;
+
+    uint uv = chroma(a[0] + a[1] + b[0] + b[1]) | (chroma(a[2] + a[3] + b[2] + b[3]) << 16);
+    d[(p.uvOffset + uint(o.y / 2) * p.uvStride + uint(o.x)) / 4u] = uv;
+}
