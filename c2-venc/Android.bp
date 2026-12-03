@@ -95,6 +95,7 @@ cc_library_shared {
     srcs: [
         "src/C2VencHost.cpp",
         "src/C2VencComponent.cpp",
+        "src/C2VencGpuConvert.cpp",
     ],
 
     cflags: [
@@ -138,6 +139,7 @@ cc_library_shared {
         "media_plugin_headers",
         "qti_kernel_headers",
         "libc2venc_headers",
+        "vulkan_headers",
     ],
 
     shared_libs: [
@@ -151,6 +153,10 @@ cc_library_shared {
         "libplatformconfig",
         "libqdMetaData",
         "libc2dcolorconvert",
+        // RGBA -> NV12 on the GPU (C2VencGpuConvert): Vulkan compute, and
+        // AHardwareBuffer_createFromHandle (LL-NDK) to import the gralloc input.
+        "libnativewindow",
+        "libvulkan",
         "libion",
         "liblog",
         "libutils",
@@ -159,7 +165,7 @@ cc_library_shared {
     static_libs: [
         "libc2venc_engine",
         "libOmxVidcCommon",
-        // RGBA -> NV12 on the CPU, as AOSP's software encoders do it.
+        // RGBA -> NV12 on the CPU when the Vulkan driver cannot do it.
         "libyuv",
     ],
 }
