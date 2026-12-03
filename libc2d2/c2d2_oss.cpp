@@ -10,8 +10,10 @@
  * H/V mirror and 0/90/180/270 target rotation; a UBWC NV12 source (the Venus
  * decoder's output: the QTI decoder converts every frame for ByteBuffer
  * clients) on the GPU only. Draws are synchronous, so flush/finish/wait are
- * no-ops. UBWC targets, macrotile, TP10/P010, blending and masks return
- * C2D_STATUS_NOT_SUPPORTED.
+ * no-ops. UBWC targets, macrotile, TP10/P010 and masks return
+ * C2D_STATUS_NOT_SUPPORTED. Alpha blending is not implemented: every draw
+ * copies, as with C2D_ALPHA_BLEND_NONE, which every known caller sets
+ * (QC2C2DEngine, libc2dcolorconvert).
  *
  * Copyright (c) 2026 kondors1995
  * SPDX-License-Identifier: BSD-3-Clause
@@ -56,7 +58,10 @@ struct Mapping {
 
 std::mutex gLock;
 std::map<uint32_t, Surface> gSurfaces;
-std::map<uintptr_t, Mapping> gMappings; /* keyed by returned gpuaddr */
+/* Keyed by the returned gpuaddr; a stack per address, so mapping a buffer
+ * twice and unmapping it once keeps the other user's mapping.
+ */
+std::map<uintptr_t, std::vector<Mapping>> gMappings;
 uint32_t gNextId = 1;
 
 constexpr uint32_t kFmtMask = 0xff;
@@ -90,11 +95,12 @@ int fdFor(const void *p, uint32_t *fdOffset = nullptr)
    if (it == gMappings.begin())
       return -1;
    --it;
-   if (a >= it->first + it->second.len)
+   const Mapping &m = it->second.back();
+   if (a >= it->first + m.len)
       return -1;
    if (fdOffset)
-      *fdOffset = (uint32_t)(a - it->first) + it->second.offset;
-   return it->second.fd;
+      *fdOffset = (uint32_t)(a - it->first) + m.offset;
+   return m.fd;
 }
 
 void syncBuf(int fd, uint64_t flags)
@@ -270,9 +276,11 @@ int toARGB(const Surface &s, int x, int y, int w, int h, Image &o)
       return libyuv::I420ToARGBMatrix(p.p0, p.s0, p.p2, p.s2, p.p1, p.s1, d, ds,
                                       full ? &libyuv::kYuvJPEGConstants : &libyuv::kYuvI601Constants, w, h);
    case C2D_COLOR_FORMAT_422_UYVY:
-      return libyuv::UYVYToARGB(p.p0, p.s0, d, ds, w, h);
+      return libyuv::UYVYToARGBMatrix(p.p0, p.s0, d, ds,
+                                      full ? &libyuv::kYuvJPEGConstants : &libyuv::kYuvI601Constants, w, h);
    case C2D_COLOR_FORMAT_422_YUYV:
-      return libyuv::YUY2ToARGB(p.p0, p.s0, d, ds, w, h);
+      return libyuv::YUY2ToARGBMatrix(p.p0, p.s0, d, ds,
+                                      full ? &libyuv::kYuvJPEGConstants : &libyuv::kYuvI601Constants, w, h);
    }
    return -1;
 }
@@ -535,6 +543,9 @@ C2D_STATUS blit(const Surface &src, const Surface &dst, uint32_t target_config, 
          Image argb;
          ret = toARGB(src, sx, sy, cw, ch, argb) || argbToFullI420(argb, a);
       } else {
+         /* YUV -> YUV keeps the values whatever the range flags say, as the
+          * blob does (its 2D engine has no YUV -> YUV matrix).
+          */
          ret = toI420(src, sx, sy, cw, ch, a);
       }
       Image *cur = &a;
@@ -727,7 +738,7 @@ EXPORT C2D_STATUS c2dMapAddr(int mem_fd, void *hostptr, uint32 len, uint32 offse
       return C2D_STATUS_INVALID_PARAM;
    uint8_t *a = (uint8_t *)hostptr + offset;
    std::lock_guard<std::mutex> l(gLock);
-   gMappings[(uintptr_t)a] = {mem_fd, len, offset};
+   gMappings[(uintptr_t)a].push_back({mem_fd, len, offset});
    *gpuaddr = a;
    if (tracing())
       ALOGI("map fd %d host %p len %u offset %u -> %p", mem_fd, hostptr, len, offset, a);
@@ -737,7 +748,12 @@ EXPORT C2D_STATUS c2dMapAddr(int mem_fd, void *hostptr, uint32 len, uint32 offse
 EXPORT C2D_STATUS c2dUnMapAddr(void *gpuaddr)
 {
    std::lock_guard<std::mutex> l(gLock);
-   gMappings.erase((uintptr_t)gpuaddr);
+   auto it = gMappings.find((uintptr_t)gpuaddr);
+   if (it != gMappings.end()) {
+      it->second.pop_back();
+      if (it->second.empty())
+         gMappings.erase(it);
+   }
    return C2D_STATUS_OK;
 }
 
