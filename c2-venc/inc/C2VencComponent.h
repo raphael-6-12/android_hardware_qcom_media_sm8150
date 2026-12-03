@@ -104,6 +104,21 @@ private:
     // configured for (camera buffers with another stride/scanline alignment,
     // or NV21) is repacked into the staging buffers.
     bool checkYuvLayout(const C2ConstGraphicBlock &block);
+
+    // UBWC input (RGBA from SurfaceFlinger, NV12 from the camera) goes to
+    // Venus as-is: the engine runs in metadata mode and reads the gralloc
+    // handle on the first frame to pick RGBA8888_UBWC / NV12_UBWC, the colour
+    // space and the buffer size (venc_empty_buf, GrallocSource branch). Venus
+    // does the RGB->YUV conversion itself, as on stock.
+    void chooseInputPath(const C2Handle *inHandle);
+    void releaseInHandle(uint32_t slot);
+    void releaseInHandles();
+    bool mInputPathChosen;
+    bool mDirectGralloc;
+    // Per input slot: the unwrapped gralloc handle and the metadata the engine
+    // reads it from, held until the encoder returns the slot (EBD).
+    std::vector<native_handle_t *> mInHandles;
+    std::vector<VideoGrallocMetadata> mInMeta;
     bool mYuvChecked;
     bool mYuvCopy;
     bool mYuvNv21;
