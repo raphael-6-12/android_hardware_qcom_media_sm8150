@@ -355,12 +355,12 @@ bool C2VencComponent::ensureStaging(uint32_t gw, uint32_t gh, uint32_t gfmt,
         }
     }
     if (!mGpu && mRgbUbwc) {
-        ALOGE("UBWC RGBA input needs the GPU conversion, which is unavailable");
+        ALOGE("UBWC RGB input needs the GPU conversion, which is unavailable");
         return false;
     }
-    ALOGI("%s staging enabled: RGBA %ux%u stride %u -> NV12 %ux%u "
+    ALOGI("%s staging enabled: RGB fmt 0x%x %ux%u stride %u -> NV12 %ux%u "
           "(ystride %u, yscan %u, uvstride %u), %zu x %u bytes",
-          mGpu ? "GPU" : "libyuv", gw, gh, gstride, mIntf->getWidth(), mIntf->getHeight(), mStageYStride,
+          mGpu ? "GPU" : "libyuv", gfmt, gw, gh, gstride, mIntf->getWidth(), mIntf->getHeight(), mStageYStride,
           mStageYScanlines, mStageUvStride, mStageIon.size(), mStageSize);
     return true;
 }
@@ -1021,7 +1021,8 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
                 dstUV, (int)mStageUvStride, (int)mIntf->getWidth(), (int)mIntf->getHeight());
         ion_unmap(submitFd, srcBase, srcSize);
         if (rc != 0) {
-            ALOGE("libyuv ABGRToNV12 failed: %d", rc);
+            ALOGE("libyuv %sToNV12 failed: %d", mConvFmt == HAL_PIXEL_FORMAT_BGRA_8888 ? "ARGB" : "ABGR",
+                  rc);
             std::lock_guard<std::mutex> lock(mLock); mInFlightCount--;
             mSignalledError = true; work->result = C2_CORRUPTED; return;
         }
