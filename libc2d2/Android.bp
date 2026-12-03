@@ -1,0 +1,33 @@
+// Open-source drop-in for the Adreno libC2D2.so blob: the C2D calls made by
+// libc2dcolorconvert and the QTI Codec2 image converter. Blits run as Vulkan
+// compute on Turnip (c2d2_vk.cpp, which also reads the Venus decoder's UBWC
+// output), else on the CPU with libyuv. Built for both ABIs (the QTI Codec2
+// service is 32-bit, so its GPU path needs a 32-bit Turnip).
+cc_library_shared {
+    name: "libC2D2",
+    vendor: true,
+    compile_multilib: "both",
+
+    srcs: [
+        "c2d2_oss.cpp",
+        "c2d2_vk.cpp",
+    ],
+
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+
+    // c2d2.h: see libc2dcolorconvert/Android.bp.
+    include_dirs: ["hardware/qcom-caf/sm8150/display/libcopybit"],
+
+    header_libs: ["vulkan_headers"],
+    shared_libs: [
+        "liblog",
+        "libvulkan",
+    ],
+    static_libs: ["libyuv"],
+    // export only the c2d* API, not the static libyuv
+    ldflags: ["-Wl,--exclude-libs,ALL"],
+}

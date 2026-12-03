@@ -1,0 +1,240 @@
+// One C2D blit (crop -> scale -> mirror -> rotate -> place) on the GPU for
+// c2d2_vk.cpp. One invocation writes a 2x2 block of the output region, so
+// 4:2:0 targets get their chroma sample from the same invocation.
+//
+// Linear surfaces are byte arrays (8-bit storage). With -DSRC_UBWC the source
+// is a UBWC NV12 image sampled through an identity Y'CbCr conversion
+// (r = Cr, g = Y, b = Cb), which the hardware decompresses.
+//
+// After editing, regenerate both variants (from libc2d2/):
+//   glslangValidator -V --target-env vulkan1.2 --vn kC2dVkLinear -o c2d2_vk_linear.spv.h c2d2_vk.comp
+//   glslangValidator -V --target-env vulkan1.2 -DSRC_UBWC --vn kC2dVkUbwc -o c2d2_vk_ubwc.spv.h c2d2_vk.comp
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef SRC_UBWC
+layout(binding = 0) uniform sampler2D uSrc;
+#else
+layout(std430, binding = 0) readonly buffer S { uint8_t sb[]; };
+#endif
+layout(std430, binding = 1) buffer D { uint8_t db[]; };
+
+// Formats (c2d2_vk.cpp, enum Fmt).
+const uint RGBA = 0u, RGB565 = 1u, NV12 = 2u, NV21 = 3u, I420 = 4u, YV12 = 5u, UYVY = 6u,
+           YUYV = 7u;
+// flags
+const uint SRC_FULL = 1u, DST_FULL = 2u, SRC_SWAP = 4u, DST_SWAP = 8u, FILTER = 16u,
+           MIRROR_H = 32u, MIRROR_V = 64u;
+
+layout(push_constant) uniform P {
+    uint srcFmt, dstFmt, flags, rot;  // rot: content rotation, clockwise quarter turns
+    uint srcOff[3];                   // plane byte offsets
+    uint srcStride[3];
+    ivec4 crop;                       // x, y, w, h in the source
+    uint dstOff[3];
+    uint dstStride[3];
+    ivec4 place;                      // x, y, w, h of the written region (rotated space)
+    ivec2 scaled;                     // crop scaled to this, before mirror/rotate
+} p;
+
+bool isYuv(uint f) { return f >= NV12; }
+
+// ---- source fetch: (Y, U, V, 255) for YUV sources, (R, G, B, A) for RGB, 0..255 ----
+
+#ifdef SRC_UBWC
+vec4 fetch(ivec2 t) {
+    vec3 c = texture(uSrc, (vec2(t) + 0.5) / vec2(textureSize(uSrc, 0))).rgb * 255.0;
+    return vec4(c.g, c.b, c.r, 255.0);
+}
+#else
+uint rd(uint o) { return uint(sb[o]); }
+
+vec4 fetch(ivec2 t) {
+    uint x = uint(t.x), y = uint(t.y);
+    uint f = p.srcFmt;
+    if (f == RGBA) {
+        uint o = p.srcOff[0] + y * p.srcStride[0] + x * 4u;
+        // C2D 8888_RGBA is packed R-high: bytes A,B,G,R; SWAP_ENDIANNESS gives R,G,B,A.
+        return (p.flags & SRC_SWAP) != 0u ? vec4(rd(o), rd(o + 1u), rd(o + 2u), rd(o + 3u))
+                                          : vec4(rd(o + 3u), rd(o + 2u), rd(o + 1u), rd(o));
+    }
+    if (f == RGB565) {
+        uint o = p.srcOff[0] + y * p.srcStride[0] + x * 2u;
+        uint v = rd(o) | (rd(o + 1u) << 8);
+        uint r = v >> 11, g = (v >> 5) & 63u, b = v & 31u;
+        return vec4((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255u);
+    }
+    float Y, U, V;
+    if (f == UYVY || f == YUYV) {
+        uint o = p.srcOff[0] + y * p.srcStride[0] + (x & ~1u) * 2u;
+        bool u = f == UYVY;
+        Y = float(rd(o + (u ? 1u : 0u) + (x & 1u) * 2u));
+        U = float(rd(o + (u ? 0u : 1u)));
+        V = float(rd(o + (u ? 2u : 3u)));
+        return vec4(Y, U, V, 255.0);
+    }
+    Y = float(rd(p.srcOff[0] + y * p.srcStride[0] + x));
+    uint cx = x >> 1, cy = y >> 1;
+    if (f == NV12 || f == NV21) {
+        uint o = p.srcOff[1] + cy * p.srcStride[1] + cx * 2u;
+        U = float(rd(o + (f == NV21 ? 1u : 0u)));
+        V = float(rd(o + (f == NV21 ? 0u : 1u)));
+    } else {  // I420: plane1 = U, plane2 = V; YV12: plane1 = V, plane2 = U
+        float a = float(rd(p.srcOff[1] + cy * p.srcStride[1] + cx));
+        float b = float(rd(p.srcOff[2] + cy * p.srcStride[2] + cx));
+        U = f == I420 ? a : b;
+        V = f == I420 ? b : a;
+    }
+    return vec4(Y, U, V, 255.0);
+}
+#endif
+
+// libyuv's nearest-neighbour column/row in its 16.16 fixed point:
+// dx = (src << 16) / dst, x = dx / 2 + i * dx, pixel = x >> 16; that is
+// ((2i + 1) * dx) >> 17, split so it cannot overflow 32 bits.
+int nearest(int i, int src, int dst) {
+    uint dx = (uint(src) << 16) / uint(dst), k = uint(2 * i + 1);
+    return int((k * (dx >> 16) + ((k * (dx & 0xffffu)) >> 16)) >> 1);
+}
+
+// Source value at output pixel o (relative to place.xy): undo rotation, then
+// mirror, then scale back into the crop.
+vec4 sampleAt(ivec2 o) {
+    ivec2 s = p.scaled;
+    ivec2 u;  // position in the scaled, unrotated image
+    if (p.rot == 1u)      u = ivec2(o.y, s.y - 1 - o.x);            // 90 cw
+    else if (p.rot == 2u) u = ivec2(s.x - 1 - o.x, s.y - 1 - o.y);  // 180
+    else if (p.rot == 3u) u = ivec2(s.x - 1 - o.y, o.x);            // 270 cw
+    else                  u = o;
+    if ((p.flags & MIRROR_H) != 0u) u.x = s.x - 1 - u.x;
+    if ((p.flags & MIRROR_V) != 0u) u.y = s.y - 1 - u.y;
+
+    ivec2 lo = p.crop.xy, hi = p.crop.xy + p.crop.zw - 1;
+    if (s == p.crop.zw) return fetch(lo + u);
+    // Sample positions as libyuv's ScaleSlope: nearest takes the source pixel
+    // under the target pixel's centre; bilinear is centre-aligned when
+    // shrinking and endpoint-aligned when enlarging an axis.
+    vec2 scale = vec2(p.crop.zw) / vec2(s);
+    if ((p.flags & FILTER) == 0u)
+        return fetch(clamp(lo + ivec2(nearest(u.x, p.crop.z, s.x), nearest(u.y, p.crop.w, s.y)), lo, hi));
+    vec2 f = (vec2(u) + 0.5) * scale - 0.5;
+    if (s.x > p.crop.z && s.x > 1) f.x = float(u.x) * float(p.crop.z - 1) / float(s.x - 1);
+    if (s.y > p.crop.w && s.y > 1) f.y = float(u.y) * float(p.crop.w - 1) / float(s.y - 1);
+    ivec2 i = ivec2(floor(f));
+    vec2 w = f - vec2(i);
+    vec4 a = fetch(clamp(lo + i, lo, hi)), b = fetch(clamp(lo + i + ivec2(1, 0), lo, hi));
+    vec4 c = fetch(clamp(lo + i + ivec2(0, 1), lo, hi)), d = fetch(clamp(lo + i + 1, lo, hi));
+    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+}
+
+// ---- colour conversion (libyuv's BT.601 maths), 0..255 ----
+
+float lumaOf(vec3 rgb, bool full) {
+    return full ? floor((77.0 * rgb.r + 150.0 * rgb.g + 29.0 * rgb.b + 128.0) / 256.0)
+                : floor((66.0 * rgb.r + 129.0 * rgb.g + 25.0 * rgb.b + 4224.0) / 256.0);
+}
+
+vec2 chromaOf(vec3 rgb, bool full) {
+    vec2 c = full ? vec2(127.0 * rgb.b - 84.0 * rgb.g - 43.0 * rgb.r,
+                         127.0 * rgb.r - 107.0 * rgb.g - 20.0 * rgb.b)
+                  : vec2(112.0 * rgb.b - 74.0 * rgb.g - 38.0 * rgb.r,
+                         112.0 * rgb.r - 94.0 * rgb.g - 18.0 * rgb.b);
+    return clamp(floor((c + 32896.0) / 256.0), 0.0, 255.0);
+}
+
+vec3 rgbOf(vec3 yuv, bool full) {
+    float y = full ? yuv.x : 1.164 * (yuv.x - 16.0);
+    float u = yuv.y - 128.0, v = yuv.z - 128.0;
+    vec3 c = full ? vec3(y + 1.402 * v, y - 0.344 * u - 0.714 * v, y + 1.772 * u)
+                  : vec3(y + 1.596 * v, y - 0.391 * u - 0.813 * v, y + 2.018 * u);
+    return clamp(floor(c + 0.5), 0.0, 255.0);
+}
+
+// ---- destination writes ----
+
+void wr(uint o, float v) { db[o] = uint8_t(uint(clamp(v, 0.0, 255.0))); }
+
+void writeRgb(ivec2 d, vec4 c) {
+    uint x = uint(d.x), y = uint(d.y);
+    if (p.dstFmt == RGBA) {
+        uint o = p.dstOff[0] + y * p.dstStride[0] + x * 4u;
+        if ((p.flags & DST_SWAP) != 0u) {
+            wr(o, c.r); wr(o + 1u, c.g); wr(o + 2u, c.b); wr(o + 3u, c.a);
+        } else {
+            wr(o, c.a); wr(o + 1u, c.b); wr(o + 2u, c.g); wr(o + 3u, c.r);
+        }
+    } else {
+        uint v = (uint(c.r) >> 3 << 11) | (uint(c.g) >> 2 << 5) | (uint(c.b) >> 3);
+        uint o = p.dstOff[0] + y * p.dstStride[0] + x * 2u;
+        db[o] = uint8_t(v & 255u);
+        db[o + 1u] = uint8_t(v >> 8);
+    }
+}
+
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy) * 2;
+    if (b.x >= p.place.z || b.y >= p.place.w) return;
+
+    bool srcYuv = isYuv(p.srcFmt), dstYuv = isYuv(p.dstFmt);
+    bool srcFull = (p.flags & SRC_FULL) != 0u, dstFull = (p.flags & DST_FULL) != 0u;
+
+    // The 2x2 block, clamped into the region (odd RGB sizes).
+    vec4 v[4];
+    bool in4[4];
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = b + ivec2(i & 1, i >> 1);
+        in4[i] = o.x < p.place.z && o.y < p.place.w;
+        v[i] = sampleAt(min(o, p.place.zw - 1));
+    }
+
+    if (!dstYuv) {
+        for (int i = 0; i < 4; ++i)
+            if (in4[i])
+                writeRgb(p.place.xy + b + ivec2(i & 1, i >> 1),
+                         srcYuv ? vec4(rgbOf(v[i].xyz, srcFull), 255.0) : v[i]);
+        return;
+    }
+
+    // YUV target: luma per pixel, chroma from the block (RGB averaged first,
+    // as libyuv does; YUV chroma averaged directly).
+    float Y[4];
+    for (int i = 0; i < 4; ++i) Y[i] = srcYuv ? v[i].x : lumaOf(v[i].rgb, dstFull);
+    vec2 row[2];
+    for (int r = 0; r < 2; ++r) {
+        vec3 a = v[r * 2].xyz, c = v[r * 2 + 1].xyz;
+        row[r] = srcYuv ? floor((a.yz + c.yz + 1.0) * 0.5) : chromaOf((a + c) * 0.5, dstFull);
+    }
+    vec2 blk = srcYuv ? floor((v[0].yz + v[1].yz + v[2].yz + v[3].yz + 2.0) * 0.25)
+                      : chromaOf((v[0].rgb + v[1].rgb + v[2].rgb + v[3].rgb) * 0.25, dstFull);
+
+    ivec2 d = p.place.xy + b;
+    uint f = p.dstFmt;
+    if (f == UYVY || f == YUYV) {
+        bool u = f == UYVY;
+        for (int r = 0; r < 2; ++r) {
+            if (!in4[r * 2]) continue;
+            uint o = p.dstOff[0] + uint(d.y + r) * p.dstStride[0] + uint(d.x) * 2u;
+            wr(o + (u ? 1u : 0u), Y[r * 2]);
+            wr(o + (u ? 3u : 2u), Y[r * 2 + 1]);
+            wr(o + (u ? 0u : 1u), row[r].x);
+            wr(o + (u ? 2u : 3u), row[r].y);
+        }
+        return;
+    }
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q = d + ivec2(i & 1, i >> 1);
+        if (in4[i]) wr(p.dstOff[0] + uint(q.y) * p.dstStride[0] + uint(q.x), Y[i]);
+    }
+    uint cx = uint(d.x) >> 1, cy = uint(d.y) >> 1;
+    if (f == NV12 || f == NV21) {
+        uint o = p.dstOff[1] + cy * p.dstStride[1] + cx * 2u;
+        wr(o, f == NV12 ? blk.x : blk.y);
+        wr(o + 1u, f == NV12 ? blk.y : blk.x);
+    } else {  // I420: plane1 = U, plane2 = V; YV12: plane1 = V, plane2 = U
+        wr(p.dstOff[1] + cy * p.dstStride[1] + cx, f == I420 ? blk.x : blk.y);
+        wr(p.dstOff[2] + cy * p.dstStride[2] + cx, f == I420 ? blk.y : blk.x);
+    }
+}
