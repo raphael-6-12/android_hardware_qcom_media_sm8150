@@ -82,9 +82,11 @@ struct Ctx {
    VkDevice dev = VK_NULL_HANDLE;
    VkQueue queue = VK_NULL_HANDLE;
    uint32_t family = 0;
-   VkSamplerYcbcrConversion ycbcr = VK_NULL_HANDLE;
-   VkSampler sampler = VK_NULL_HANDLE;
-   Pipe linear, ubwc;
+   // Per UBWC source format (0: NV12, 1: TP10): a Y'CbCr sampler must be
+   // immutable in its set layout, so each format has its own pipeline.
+   VkSamplerYcbcrConversion ycbcr[2] = {};
+   VkSampler sampler[2] = {};
+   Pipe linear, ubwc[2];
    VkCommandPool cmdPool = VK_NULL_HANDLE;
    VkCommandBuffer cmd = VK_NULL_HANDLE;
    VkFence fence = VK_NULL_HANDLE;
@@ -120,15 +122,23 @@ bool hasExt(const std::vector<VkExtensionProperties> &have, const char *e)
    return false;
 }
 
-bool makePipe(Pipe &p, bool ubwc)
+// The UBWC formats the decoder hands over, as two-plane Y'CbCr formats.
+const VkFormat kUbwcFormat[2] = {VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                 VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16};
+
+int ubwcKind(Fmt f) { return f == TP10 ? 1 : 0; }
+
+// kind < 0: linear source buffer; else the UBWC format index.
+bool makePipe(Pipe &p, int kind)
 {
+   const bool ubwc = kind >= 0;
    VkDescriptorSetLayoutBinding b[3] = {};
    b[0].binding = 0;
    b[0].descriptorType =
       ubwc ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
    b[0].descriptorCount = 1;
    b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-   b[0].pImmutableSamplers = ubwc ? &g.sampler : nullptr;  // required for Y'CbCr
+   b[0].pImmutableSamplers = ubwc ? &g.sampler[kind] : nullptr;  // required for Y'CbCr
    for (int i = 1; i < 3; i++) {  // the target as bytes and as words
       b[i].binding = i;
       b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -192,9 +202,11 @@ void teardown()
       vkDestroyFence(g.dev, g.fence, nullptr);
       vkDestroyCommandPool(g.dev, g.cmdPool, nullptr);
       destroyPipe(g.linear);
-      destroyPipe(g.ubwc);
-      vkDestroySampler(g.dev, g.sampler, nullptr);
-      vkDestroySamplerYcbcrConversion(g.dev, g.ycbcr, nullptr);
+      for (int k = 0; k < 2; k++) {
+         destroyPipe(g.ubwc[k]);
+         vkDestroySampler(g.dev, g.sampler[k], nullptr);
+         vkDestroySamplerYcbcrConversion(g.dev, g.ycbcr[k], nullptr);
+      }
       vkDestroyDevice(g.dev, nullptr);
    }
    if (g.instance != VK_NULL_HANDLE)
@@ -282,21 +294,33 @@ bool init()
       return false;
 
    // Raw Y'CbCr: r = Cr, g = Y, b = Cb, chroma of luma texel x at x / 2.
-   VkSamplerYcbcrConversionCreateInfo yc = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO};
-   yc.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-   yc.ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
-   yc.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
-   yc.xChromaOffset = yc.yChromaOffset = VK_CHROMA_LOCATION_MIDPOINT;
-   yc.chromaFilter = VK_FILTER_NEAREST;
-   VK_CHECK(vkCreateSamplerYcbcrConversion(g.dev, &yc, nullptr, &g.ycbcr));
-   VkSamplerYcbcrConversionInfo yi = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO, nullptr,
-                                      g.ycbcr};
-   VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, &yi};
-   sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
-   sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-   VK_CHECK(vkCreateSampler(g.dev, &sci, nullptr, &g.sampler));
+   // TP10 is optional: without it 10-bit decodes stay unconverted.
+   for (int k = 0; k < 2; k++) {
+      VkSamplerYcbcrConversionCreateInfo yc = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO};
+      yc.format = kUbwcFormat[k];
+      yc.ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
+      yc.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+      yc.xChromaOffset = yc.yChromaOffset = VK_CHROMA_LOCATION_MIDPOINT;
+      yc.chromaFilter = VK_FILTER_NEAREST;
+      bool ok = vkCreateSamplerYcbcrConversion(g.dev, &yc, nullptr, &g.ycbcr[k]) == VK_SUCCESS;
+      if (ok) {
+         VkSamplerYcbcrConversionInfo yi = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO, nullptr,
+                                            g.ycbcr[k]};
+         VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, &yi};
+         sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+         sci.addressModeU = sci.addressModeV = sci.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+         ok = vkCreateSampler(g.dev, &sci, nullptr, &g.sampler[k]) == VK_SUCCESS &&
+              makePipe(g.ubwc[k], k);
+      }
+      if (!ok) {
+         if (k == 0)
+            return false;
+         ALOGW("no UBWC TP10 sampling; 10-bit sources stay unsupported");
+      }
+   }
 
-   if (!makePipe(g.linear, false) || !makePipe(g.ubwc, true))
+   if (!makePipe(g.linear, -1))
       return false;
 
    VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -381,6 +405,7 @@ bool makeBuffer(int fd, Import &i)
 // copy target.
 bool makeNv12Image(const Surf &s, bool ubwc, VkImageUsageFlags usage, Import &i)
 {
+   const int kind = ubwcKind(s.fmt);
    VkSubresourceLayout pl[2] = {};
    for (int p = 0; p < 2; p++) {
       pl[p].offset = s.off[p];
@@ -395,7 +420,7 @@ bool makeNv12Image(const Surf &s, bool ubwc, VkImageUsageFlags usage, Import &i)
                                           &mod, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
    VkImageCreateInfo ic = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext};
    ic.imageType = VK_IMAGE_TYPE_2D;
-   ic.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+   ic.format = kUbwcFormat[kind];
    ic.extent = {s.w, s.h, 1};
    ic.mipLevels = 1;
    ic.arrayLayers = 1;
@@ -414,7 +439,7 @@ bool makeNv12Image(const Surf &s, bool ubwc, VkImageUsageFlags usage, Import &i)
       return true;
 
    VkSamplerYcbcrConversionInfo yi = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO, nullptr,
-                                      g.ycbcr};
+                                      g.ycbcr[kind]};
    VkImageViewCreateInfo vc = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &yi};
    vc.image = i.image;
    vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -483,7 +508,7 @@ bool submit(const Blit &b, Import &si, Import &di)
 bool copyNv12(const Blit &b, bool *done)
 {
    *done = false;
-   if (!b.src.ubwc || b.dst.fmt != NV12 || b.rot || b.mirrorH || b.mirrorV ||
+   if (!b.src.ubwc || b.src.fmt != NV12 || b.dst.fmt != NV12 || b.rot || b.mirrorH || b.mirrorV ||
        b.crop[2] != b.place[2] || b.crop[3] != b.place[3] || b.scaled[0] != b.crop[2] ||
        b.scaled[1] != b.crop[3] || ((b.crop[0] | b.crop[1] | b.place[0] | b.place[1]) & 1) ||
        ((b.dst.stride[0] | b.dst.stride[1]) & 63) || ((b.dst.off[0] | b.dst.off[1]) & 63))
@@ -553,7 +578,8 @@ bool available()
 
 bool blit(const Blit &b)
 {
-   if (!available() || b.dst.ubwc || (b.src.ubwc && b.src.fmt != NV12))
+   if (!available() || b.dst.ubwc || (b.src.ubwc && b.src.fmt != NV12 && b.src.fmt != TP10) ||
+       (b.src.fmt == TP10 && (!b.src.ubwc || g.ubwc[1].pipeline == VK_NULL_HANDLE)))
       return false;
    bool submitted;
    if (copyNv12(b, &submitted))
@@ -569,7 +595,7 @@ bool blit(const Blit &b)
    if (!import(b.dst, false, di) || (!shared && !import(b.src, b.src.ubwc, si)))
       return false;
    Import *src = shared ? &di : &si, *dst = &di;
-   const Pipe &p = b.src.ubwc ? g.ubwc : g.linear;
+   const Pipe &p = b.src.ubwc ? g.ubwc[ubwcKind(b.src.fmt)] : g.linear;
 
    VkDescriptorBufferInfo sbi = {src->buf, 0, VK_WHOLE_SIZE};
    VkDescriptorImageInfo sii = {VK_NULL_HANDLE, src->view, VK_IMAGE_LAYOUT_GENERAL};

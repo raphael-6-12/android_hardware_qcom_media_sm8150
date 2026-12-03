@@ -18,11 +18,12 @@
 
 namespace c2dvk {
 
-enum Fmt : uint32_t { RGBA, RGB565, NV12, NV21, I420, YV12, UYVY, YUYV };
+// TP10 (Venus 10-bit, 3 pixels per 4 bytes) only as a UBWC source.
+enum Fmt : uint32_t { RGBA, RGB565, NV12, NV21, I420, YV12, UYVY, YUYV, TP10 };
 
 struct Surf {
    Fmt fmt;
-   bool ubwc;       // source only, NV12 only: Venus UBWC layout, off[] = metadata planes
+   bool ubwc;       // source only, NV12/TP10: Venus UBWC layout, off[] = metadata planes
    bool full;       // BT.601 full range (YUV)
    bool swap;       // RGBA bytes R,G,B,A instead of A,B,G,R
    int fd;          // dma-buf holding every plane

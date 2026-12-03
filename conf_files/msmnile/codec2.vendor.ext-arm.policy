@@ -1,0 +1,18 @@
+# device specific syscalls
+pselect6: 1
+eventfd2: 1
+sendto: 1
+recvfrom: 1
+_llseek: 1
+sysinfo: 1
+getcwd: 1
+getdents64: 1
+
+# The open-source libC2D2 (libc2d2/) converts the QTI decoders' output on the
+# GPU through Vulkan; Turnip sets its worker threads' scheduling policy.
+# Without these the service dies with SIGSYS on the first converted frame.
+sched_setscheduler: 1
+sched_getscheduler: 1
+sched_setparam: 1
+sched_getparam: 1
+sched_getaffinity: 1

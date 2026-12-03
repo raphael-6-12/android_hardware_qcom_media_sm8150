@@ -48,7 +48,8 @@ bool isYuv(uint f) { return f >= NV12; }
 
 #ifdef SRC_UBWC
 vec4 fetch(ivec2 t) {
-    vec3 c = texture(uSrc, (vec2(t) + 0.5) / vec2(textureSize(uSrc, 0))).rgb * 255.0;
+    // Rounded to 8 bits: exact for NV12, round-to-nearest for 10-bit TP10.
+    vec3 c = floor(texture(uSrc, (vec2(t) + 0.5) / vec2(textureSize(uSrc, 0))).rgb * 255.0 + 0.5);
     return vec4(c.g, c.b, c.r, 255.0);
 }
 #else

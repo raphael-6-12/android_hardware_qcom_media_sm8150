@@ -7,10 +7,10 @@
  *
  * Supported: host surfaces (RGB/YUV, WITH_PHYS) in NV12, NV21, I420, YV12,
  * UYVY, YUY2, RGBA8888 and RGB565; source crop, scaling to target_rect,
- * H/V mirror and 0/90/180/270 target rotation; a UBWC NV12 source (the Venus
- * decoder's output: the QTI decoder converts every frame for ByteBuffer
- * clients) on the GPU only. Draws are synchronous, so flush/finish/wait are
- * no-ops. UBWC targets, macrotile, TP10/P010 and masks return
+ * H/V mirror and 0/90/180/270 target rotation; UBWC NV12 and TP10 sources
+ * (the Venus decoder's 8- and 10-bit output: the QTI decoder converts every
+ * frame for ByteBuffer clients) on the GPU only. Draws are synchronous, so flush/finish/wait are
+ * no-ops. UBWC targets, macrotile, linear TP10/P010 and masks return
  * C2D_STATUS_NOT_SUPPORTED. Alpha blending is not implemented: every draw
  * copies, as with C2D_ALPHA_BLEND_NONE, which every known caller sets
  * (QC2C2DEngine, libc2dcolorconvert).
@@ -153,14 +153,17 @@ bool ubwc(const Surface &s)
    return (s.kind == RGB ? s.rgb.format : s.yuv.format) & C2D_FORMAT_UBWC_COMPRESSED;
 }
 
-/* A UBWC source is accepted here only as NV12 and only the GPU reads it. */
+/* A UBWC source is accepted here only as NV12 or TP10 (the 10-bit decoder's
+ * output), and only the GPU reads it.
+ */
 bool supported(const Surface &s, bool isSource)
 {
    uint32_t f = s.kind == RGB ? s.rgb.format : s.yuv.format;
    if (f & kUnsupportedBits)
       return false;
-   if (ubwc(s) && !(isSource && s.kind == YUV && (f & kFmtMask) == C2D_COLOR_FORMAT_420_NV12))
-      return false;
+   if (ubwc(s))
+      return isSource && s.kind == YUV &&
+             ((f & kFmtMask) == C2D_COLOR_FORMAT_420_NV12 || (f & kFmtMask) == C2D_COLOR_FORMAT_420_TP10);
    switch (f & kFmtMask) {
    case C2D_COLOR_FORMAT_8888_RGBA:
    case C2D_COLOR_FORMAT_565_RGB:
@@ -418,6 +421,7 @@ bool gpuSurf(const Surface &s, c2dvk::Surf &o)
    case C2D_COLOR_FORMAT_420_YV12:  o.fmt = c2dvk::YV12; break;
    case C2D_COLOR_FORMAT_422_UYVY:  o.fmt = c2dvk::UYVY; break;
    case C2D_COLOR_FORMAT_422_YUYV:  o.fmt = c2dvk::YUYV; break;
+   case C2D_COLOR_FORMAT_420_TP10:  o.fmt = c2dvk::TP10; break;
    default: return false;
    }
    o.ubwc = f & C2D_FORMAT_UBWC_COMPRESSED;
