@@ -28,6 +28,7 @@
 #include <Codec2Mapper.h>
 #include <log/log.h>
 
+#include <cutils/properties.h>
 #include <media/msm_media_info.h>
 
 #include "video_encoder_device_v4l2.h"
@@ -36,6 +37,10 @@
 
 #undef LOG_TAG
 #define LOG_TAG "C2VencComponent"
+
+#ifndef GRALLOC_USAGE_PRIVATE_ALLOC_UBWC
+#define GRALLOC_USAGE_PRIVATE_ALLOC_UBWC (UINT32_C(1) << 28)  // QTI gralloc_priv.h
+#endif
 
 namespace android {
 
@@ -72,15 +77,19 @@ public:
         noTimeStretch();
         setDerivedInstance(this);
 
-        // The engine consumes graphic buffers by fd. CPU_READ is advertised on
-        // purpose: QTI gralloc never allocates UBWC for CPU-readable buffers,
-        // and the engine is configured for linear NV12, so a camera that would
-        // otherwise pick UBWC for its video stream can't hand us compressed
-        // frames. It also lets checkYuvLayout() map the first frame.
+        // Input buffers: ask gralloc for UBWC, which Venus reads directly
+        // (screen recording composes into UBWC RGBA, the camera fills UBWC
+        // NV12), as the QTI encoder does on stock. With
+        // persist.vendor.c2venc.ubwc=0 advertise CPU_READ instead: QTI gralloc
+        // never allocates UBWC for CPU-readable buffers, so input stays linear
+        // and RGBA goes through the libyuv staging path.
+        const uint64_t inputUsage =
+                (uint64_t)C2AndroidMemoryUsage::HW_CODEC_READ |
+                (property_get_bool("persist.vendor.c2venc.ubwc", true)
+                         ? (uint64_t)GRALLOC_USAGE_PRIVATE_ALLOC_UBWC
+                         : (uint64_t)C2MemoryUsage::CPU_READ);
         addParameter(DefineParam(mUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
-                             .withConstValue(new C2StreamUsageTuning::input(
-                                     0u, (uint64_t)C2AndroidMemoryUsage::HW_CODEC_READ |
-                                                 C2MemoryUsage::CPU_READ))
+                             .withConstValue(new C2StreamUsageTuning::input(0u, inputUsage))
                              .build());
 
         addParameter(DefineParam(mSize, C2_PARAMKEY_PICTURE_SIZE)
@@ -231,6 +240,8 @@ C2VencComponent::C2VencComponent(const char *name, c2_node_id_t id,
       mAsyncThreadRunning(false),
       mSawInputEos(false),
       mLoggedInputFormat(false),
+      mInputPathChosen(false),
+      mDirectGralloc(false),
       mYuvChecked(false), mYuvCopy(false), mYuvNv21(false),
       mConversionNeeded(false),
       mConvSrcFormat(0),
@@ -420,6 +431,55 @@ bool C2VencComponent::checkYuvLayout(const C2ConstGraphicBlock &block) {
     mYuvCopy = true;
     mYuvNv21 = nv21;
     return true;
+}
+
+void C2VencComponent::chooseInputPath(const C2Handle *inHandle) {
+    mInputPathChosen = true;
+    mDirectGralloc = false;
+    native_handle_t *nh = UnwrapNativeCodec2GrallocHandle(inHandle);
+    if (nh == nullptr) {
+        ALOGW("input is not a gralloc buffer; using the fd path");
+        return;
+    }
+    const private_handle_t *ph = reinterpret_cast<const private_handle_t *>(nh);
+    const bool ubwc = ph->flags & (private_handle_t::PRIV_FLAGS_UBWC_ALIGNED |
+                                   private_handle_t::PRIV_FLAGS_UBWC_ALIGNED_PI);
+    const int fmt = ph->format;
+    native_handle_close(nh);
+    native_handle_delete(nh);
+
+    // The engine's GrallocSource branch knows RGBA_8888 (not RGBX) and the
+    // NV12 variants; linear input keeps the existing staging/repack paths.
+    const bool rgb = fmt == HAL_PIXEL_FORMAT_RGBA_8888 || fmt == HAL_PIXEL_FORMAT_RGBX_8888 ||
+                     fmt == HAL_PIXEL_FORMAT_BGRA_8888;
+    mDirectGralloc = ubwc && (!rgb || fmt == HAL_PIXEL_FORMAT_RGBA_8888);
+    if (ubwc && !mDirectGralloc) {
+        ALOGE("UBWC input format 0x%x is not supported by the encoder", fmt);
+    }
+    if (mDirectGralloc) {
+        std::lock_guard<std::mutex> lock(mLock);
+        mInHandles.assign(mInBufCount, nullptr);
+        mInMeta.assign(mInBufCount, VideoGrallocMetadata{});
+        mDev->venc_set_meta_mode(true);
+    }
+    ALOGI("input format 0x%x %s: %s", fmt, ubwc ? "UBWC" : "linear",
+          mDirectGralloc ? "direct to Venus" : "fd/staging path");
+}
+
+// Caller holds mLock.
+void C2VencComponent::releaseInHandle(uint32_t slot) {
+    if (slot < mInHandles.size() && mInHandles[slot] != nullptr) {
+        native_handle_close(mInHandles[slot]);
+        native_handle_delete(mInHandles[slot]);
+        mInHandles[slot] = nullptr;
+    }
+}
+
+// Caller holds mLock.
+void C2VencComponent::releaseInHandles() {
+    for (uint32_t i = 0; i < mInHandles.size(); ++i) {
+        releaseInHandle(i);
+    }
 }
 
 void C2VencComponent::releaseStaging() {
@@ -657,6 +717,13 @@ c2_status_t C2VencComponent::onStop() {
         mInNext = 0;
         mOutSlots.clear();
         mOutputsSeeded = false;
+        releaseInHandles();
+    }
+    // The next session re-reads the input format from its first frame.
+    mInputPathChosen = false;
+    mDirectGralloc = false;
+    if (mDev != nullptr) {
+        mDev->venc_set_meta_mode(false);
     }
     return C2_OK;
 }
@@ -680,6 +747,7 @@ c2_status_t C2VencComponent::onFlush_sm() {
         mInFlightCount = 0;
         mOutSlots.clear();
         mOutputsSeeded = false;
+        releaseInHandles();
     }
     return C2_OK;
 }
@@ -791,12 +859,15 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
         mLoggedInputFormat = true;
         mConvGw = gw; mConvGh = gh; mConvFmt = gfmt; mConvStride = gstride;
     }
-    if (!ensureStaging(mConvGw, mConvGh, mConvFmt, mConvStride)) {
+    if (!mInputPathChosen) {
+        chooseInputPath(inHandle);
+    }
+    if (!mDirectGralloc && !ensureStaging(mConvGw, mConvGh, mConvFmt, mConvStride)) {
         mSignalledError = true;
         work->result = C2_CORRUPTED;
         return;
     }
-    if (!mConversionNeeded && !mYuvChecked && !checkYuvLayout(inBlock)) {
+    if (!mDirectGralloc && !mConversionNeeded && !mYuvChecked && !checkYuvLayout(inBlock)) {
         mSignalledError = true;
         work->result = C2_CORRUPTED;
         return;
@@ -831,7 +902,31 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
 
     int submitFd = inHandle->data[0];
     const uint32_t stageIdx = mStageIon.empty() ? 0 : (in % mStageIon.size());
-    if (mConversionNeeded && !mStageIon.empty()) {
+    if (mDirectGralloc) {
+        // Venus reads the gralloc buffer itself; the engine takes fd, size and
+        // format from the handle. The clone keeps the fds open until EBD.
+        native_handle_t *nh = UnwrapNativeCodec2GrallocHandle(inHandle);
+        if (nh == nullptr || nh->numFds < 1) {
+            ALOGE("cannot unwrap the gralloc handle of a direct input");
+            if (nh != nullptr) {
+                native_handle_close(nh);
+                native_handle_delete(nh);
+            }
+            std::lock_guard<std::mutex> lock(mLock); mInFlightCount--;
+            mSignalledError = true; work->result = C2_CORRUPTED; return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mLock);
+            releaseInHandle(in);
+            mInHandles[in] = nh;
+            mInMeta[in].eType = kMetadataBufferTypeGrallocSource;
+            mInMeta[in].pHandle = nh;
+        }
+        submitFd = nh->data[0];
+        inHdr->pBuffer = reinterpret_cast<OMX_U8 *>(&mInMeta[in]);
+        inHdr->nFilledLen = sizeof(VideoGrallocMetadata);
+        inHdr->nAllocLen = sizeof(VideoGrallocMetadata);
+    } else if (mConversionNeeded && !mStageIon.empty()) {
         const int srcStrideBytes = (int)(mConvStride * 4);
         const int srcSize = srcStrideBytes * (int)mConvGh;
         void *srcBase = ion_map(submitFd, srcSize);
@@ -896,6 +991,7 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
     if (!mDev->venc_empty_buf(inHdr, nullptr, in, submitFd)) {
         ALOGE("venc_empty_buf failed (slot %u ts %lld)", in, (long long)ts);
         std::lock_guard<std::mutex> lock(mLock);
+        releaseInHandle(in);
         mInFlight.erase(ts);
         mInFlightCount--;
         mSignalledError = true;
@@ -925,8 +1021,10 @@ c2_status_t C2VencComponent::drain(uint32_t drainMode,
 }
 
 void C2VencComponent::onInputDone(OMX_BUFFERHEADERTYPE *hdr) {
-    (void)hdr;
     std::lock_guard<std::mutex> lock(mLock);
+    if (m_inp_mem_ptr != nullptr && hdr >= m_inp_mem_ptr && hdr < m_inp_mem_ptr + mInBufCount) {
+        releaseInHandle((uint32_t)(hdr - m_inp_mem_ptr));
+    }
     if (mInFlightCount > 0) {
         mInFlightCount--;
     }
