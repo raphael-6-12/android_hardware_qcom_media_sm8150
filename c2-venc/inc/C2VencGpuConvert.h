@@ -111,6 +111,7 @@ private:
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID mGetAhbProps = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR mGetFdProps = nullptr;
     bool mHasModifiers = false;  // VK_EXT_image_drm_format_modifier enabled
+    bool mLoggedImport = false;
 };
 
 }  // namespace android

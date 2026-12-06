@@ -356,12 +356,8 @@ C2VencGpuConvert::SrcImg *C2VencGpuConvert::importSrc(const Src &src) {
                                              AHARDWAREBUFFER_CREATE_FROM_HANDLE_METHOD_CLONE,
                                              &s.ahb) != 0) {
             s.ahb = nullptr;
-            const int *pi = src.handle->data;  // DIAG
-            ALOGE("cannot wrap the input gralloc buffer: desc %ux%u fmt %u usage 0x%" PRIx64
-                  " stride %u; handle numFds %d numInts %d fdsize %lld ints %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
-                  desc.width, desc.height, desc.format, desc.usage, desc.stride,
-                  src.handle->numFds, src.handle->numInts, (long long)lseek(pi[0], 0, SEEK_END),
-                  pi[2], pi[3], pi[4], pi[5], pi[6], pi[7], pi[8], pi[9], pi[10], pi[11], pi[12], pi[13], pi[14], pi[15]);
+            ALOGE("cannot wrap the input gralloc buffer (%ux%u fmt %u usage 0x%" PRIx64
+                  " stride %u)", desc.width, desc.height, desc.format, desc.usage, desc.stride);
             return false;
         }
         VkAndroidHardwareBufferFormatPropertiesANDROID fp = {
@@ -510,9 +506,8 @@ bool C2VencGpuConvert::importSrcDmaBuf(const Src &src, SrcImg &s) {
         s.view = VK_NULL_HANDLE;
         return false;
     }
-    static bool logged;
-    if (!logged) {
-        logged = true;
+    if (!mLoggedImport) {
+        mLoggedImport = true;
         ALOGI("input imported as dma-buf: %ux%u %s pitch %u, %lld bytes", src.width, src.height,
               ubwc ? "UBWC" : "linear", (unsigned)plane.rowPitch, (long long)fdSize);
     }
