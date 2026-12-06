@@ -468,7 +468,7 @@ void C2VencComponent::chooseInputPath(const C2Handle *inHandle) {
     const bool ubwc = ph->flags & (private_handle_t::PRIV_FLAGS_UBWC_ALIGNED |
                                    private_handle_t::PRIV_FLAGS_UBWC_ALIGNED_PI);
     const int fmt = ph->format;
-    native_handle_close(nh);
+    // A view: the fds still belong to the C2 block.
     native_handle_delete(nh);
 
     // Venus takes UBWC NV12 directly. Its firmware has no RGB input
@@ -525,12 +525,10 @@ void C2VencComponent::releaseStaging() {
 // staging buffer dstFd. *srcUbwc tells the caller whether libyuv could take
 // over (it cannot read UBWC).
 bool C2VencComponent::gpuConvert(const C2Handle *inHandle, int dstFd, bool *srcUbwc) {
+    // A view: the fds still belong to the C2 block, so never close them.
     native_handle_t *nh = UnwrapNativeCodec2GrallocHandle(inHandle);
     if (nh == nullptr || nh->numFds < 1) {
-        if (nh != nullptr) {
-            native_handle_close(nh);
-            native_handle_delete(nh);
-        }
+        if (nh != nullptr) native_handle_delete(nh);
         return false;
     }
     const private_handle_t *ph = reinterpret_cast<const private_handle_t *>(nh);
@@ -544,7 +542,6 @@ bool C2VencComponent::gpuConvert(const C2Handle *inHandle, int dstFd, bool *srcU
             mStageYStride, mStageYScanlines, mStageUvStride,
     };
     const bool ok = mGpu->convert(src, dst);
-    native_handle_close(nh);
     native_handle_delete(nh);
     return ok;
 }
@@ -978,7 +975,11 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
     if (mDirectGralloc) {
         // Venus reads the gralloc buffer itself; the engine takes fd, size and
         // format from the handle. The clone keeps the fds open until EBD.
-        native_handle_t *nh = UnwrapNativeCodec2GrallocHandle(inHandle);
+        // UnwrapNativeCodec2GrallocHandle() returns a view whose fds belong
+        // to the C2 block; take our own copies, released in releaseInHandle().
+        native_handle_t *view = UnwrapNativeCodec2GrallocHandle(inHandle);
+        native_handle_t *nh = view != nullptr ? native_handle_clone(view) : nullptr;
+        if (view != nullptr) native_handle_delete(view);
         if (nh == nullptr || nh->numFds < 1) {
             ALOGE("cannot unwrap the gralloc handle of a direct input");
             if (nh != nullptr) {
