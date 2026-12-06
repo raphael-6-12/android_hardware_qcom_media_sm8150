@@ -69,3 +69,6 @@ uname: 1
 faccessat2: 1
 tee: 1
 splice: 1
+# debuggerd_signal_handler calls getppid before handing off to crash_dump;
+# without it every crash becomes SIGSYS with no tombstone.
+getppid: 1
