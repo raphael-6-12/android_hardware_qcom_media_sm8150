@@ -30,6 +30,7 @@
 
 #include <cutils/properties.h>
 #include <media/msm_media_info.h>
+#include <qdMetaData.h>
 
 #include "video_encoder_device_v4l2.h"
 // For struct venc_msg / VEN_MSG_* only; the OMX class it declares is unused.
@@ -491,6 +492,14 @@ void C2VencComponent::chooseInputPath(const C2Handle *inHandle) {
 // Caller holds mLock.
 void C2VencComponent::releaseInHandle(uint32_t slot) {
     if (slot < mInHandles.size() && mInHandles[slot] != nullptr) {
+        // The engine's getMetaData() calls may have mapped the metadata fd
+        // into this process; getMetaDataAndUnmap() is the only exported way
+        // to unmap it with the right size (it knows the reserved region).
+        auto *ph = reinterpret_cast<private_handle_t *>(mInHandles[slot]);
+        if (ph->base_metadata) {
+            int32_t unused = 0;
+            getMetaDataAndUnmap(ph, GET_PP_PARAM_INTERLACED, &unused);
+        }
         native_handle_close(mInHandles[slot]);
         native_handle_delete(mInHandles[slot]);
         mInHandles[slot] = nullptr;
@@ -989,6 +998,13 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
             std::lock_guard<std::mutex> lock(mLock); mInFlightCount--;
             mSignalledError = true; work->result = C2_CORRUPTED; return;
         }
+        // base and base_metadata are the producer's mappings (the camera
+        // HAL's, for camcorder surfaces): addresses in another process. Left
+        // set, libqdMetaData dereferences them instead of mapping fd_metadata
+        // and the engine faults in is_ubwc_interlaced().
+        auto *ph = reinterpret_cast<private_handle_t *>(nh);
+        ph->base = 0;
+        ph->base_metadata = 0;
         {
             std::lock_guard<std::mutex> lock(mLock);
             releaseInHandle(in);
