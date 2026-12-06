@@ -1148,8 +1148,14 @@ void C2VencComponent::onOutputDone(OMX_BUFFERHEADERTYPE *hdr, const ::venc_msg &
     const int64_t ts = msg.buf.timestamp;
     const bool eos = (msg.buf.flags & OMX_BUFFERFLAG_EOS) != 0;
     const bool csd = (msg.buf.flags & OMX_BUFFERFLAG_CODECCONFIG) != 0;
-    ALOGI("FBD slot %u len %zu off %zu ts %lld flags 0x%lx%s%s", slot, len, off, (long long)ts,
-          msg.buf.flags, csd ? " CSD" : "", eos ? " EOS" : "");
+    // One line per output frame: verbose only, except codec config and EOS.
+    if (csd || eos) {
+        ALOGI("FBD slot %u len %zu off %zu ts %lld flags 0x%lx%s%s", slot, len, off,
+              (long long)ts, msg.buf.flags, csd ? " CSD" : "", eos ? " EOS" : "");
+    } else {
+        ALOGV("FBD slot %u len %zu off %zu ts %lld flags 0x%lx", slot, len, off, (long long)ts,
+              msg.buf.flags);
+    }
 
     if (block && csd && len > 0) {
         C2WriteView view = block->map().get();
