@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 
+#include <media/hardware/HardwareAPI.h>  // VideoGrallocMetadata
 #include <SimpleC2Component.h>
 #include <SimpleC2Interface.h>
 
