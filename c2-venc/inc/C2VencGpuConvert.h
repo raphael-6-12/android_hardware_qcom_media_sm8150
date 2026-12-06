@@ -81,6 +81,10 @@ private:
     };
 
     SrcImg *importSrc(const Src &src);
+    // Imports the gralloc buffer's dma-buf with an explicit DRM modifier
+    // (QCOM_COMPRESSED for UBWC), the way the driver's own AHB import does,
+    // without gralloc's validateBufferSize; false if the driver cannot.
+    bool importSrcDmaBuf(const Src &src, SrcImg &s);
     DstBuf *importDst(const Dst &dst);
     void destroy(SrcImg &s);
     void destroy(DstBuf &d);
@@ -106,6 +110,7 @@ private:
 
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID mGetAhbProps = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR mGetFdProps = nullptr;
+    bool mHasModifiers = false;  // VK_EXT_image_drm_format_modifier enabled
 };
 
 }  // namespace android

@@ -5,7 +5,9 @@
 #include "C2VencGpuConvert.h"
 
 #include <fcntl.h>
+#include <inttypes.h>
 #include <linux/dma-heap.h>
+#include <sys/types.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -14,11 +16,20 @@
 #include <android/hardware_buffer.h>
 #include <log/log.h>
 #include <vndk/hardware_buffer.h>
+#include <gralloc_priv.h>
 
 #include "C2VencGpuConvert.spv.h"
 
 #undef LOG_TAG
 #define LOG_TAG "C2VencGpuConvert"
+
+// drm_fourcc.h values; the vendor sysroot does not ship the header.
+#ifndef DRM_FORMAT_MOD_LINEAR
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#endif
+#ifndef DRM_FORMAT_MOD_QCOM_COMPRESSED
+#define DRM_FORMAT_MOD_QCOM_COMPRESSED ((0x05ULL << 56) | 1ULL)
+#endif
 
 namespace android {
 
@@ -99,7 +110,7 @@ bool C2VencGpuConvert::init() {
     const bool ok = [&]() -> bool {
         VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "c2-venc";
-        app.apiVersion = VK_API_VERSION_1_1;
+        app.apiVersion = VK_API_VERSION_1_2;
         VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
         VK_CHECK(vkCreateInstance(&ici, nullptr, &mInstance));
@@ -126,7 +137,7 @@ bool C2VencGpuConvert::init() {
         }
         if (mQueueFamily == qn) return false;
 
-        const char *exts[] = {
+        std::vector<const char *> exts = {
                 VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
                 VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
                 VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
@@ -136,14 +147,23 @@ bool C2VencGpuConvert::init() {
         vkEnumerateDeviceExtensionProperties(mPhys, nullptr, &en, nullptr);
         std::vector<VkExtensionProperties> have(en);
         vkEnumerateDeviceExtensionProperties(mPhys, nullptr, &en, have.data());
+        auto has = [&](const char *e) {
+            for (const VkExtensionProperties &h : have) {
+                if (!strcmp(h.extensionName, e)) return true;
+            }
+            return false;
+        };
         for (const char *e : exts) {
-            bool found = false;
-            for (const VkExtensionProperties &h : have) found |= !strcmp(h.extensionName, e);
-            if (!found) {
+            if (!has(e)) {
                 ALOGW("Vulkan driver lacks %s", e);
                 return false;
             }
         }
+        // Optional: direct dma-buf import of UBWC buffers. Its dependencies
+        // (image_format_list etc.) are core in Vulkan 1.2.
+        mHasModifiers = props.apiVersion >= VK_API_VERSION_1_2 &&
+                        has(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+        if (mHasModifiers) exts.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
         const float prio = 1.0f;
         VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         qci.queueFamilyIndex = mQueueFamily;
@@ -152,8 +172,8 @@ bool C2VencGpuConvert::init() {
         VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = sizeof(exts) / sizeof(exts[0]);
-        dci.ppEnabledExtensionNames = exts;
+        dci.enabledExtensionCount = (uint32_t)exts.size();
+        dci.ppEnabledExtensionNames = exts.data();
         VK_CHECK(vkCreateDevice(mPhys, &dci, nullptr, &mDev));
         vkGetDeviceQueue(mDev, mQueueFamily, 0, &mQueue);
         mGetAhbProps = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(
@@ -314,6 +334,16 @@ C2VencGpuConvert::SrcImg *C2VencGpuConvert::importSrc(const Src &src) {
     s.w = src.width;
     s.h = src.height;
     s.lastUse = ++mUseCounter;
+    if (mHasModifiers && importSrcDmaBuf(src, s)) {
+        mSrcCache.push_back(s);
+        return &mSrcCache.back();
+    }
+    destroy(s);
+    s.dev = st.st_dev;
+    s.ino = st.st_ino;
+    s.w = src.width;
+    s.h = src.height;
+    s.lastUse = mUseCounter;
     const bool ok = [&]() -> bool {
         AHardwareBuffer_Desc desc = {};
         desc.width = src.width;
@@ -326,7 +356,12 @@ C2VencGpuConvert::SrcImg *C2VencGpuConvert::importSrc(const Src &src) {
                                              AHARDWAREBUFFER_CREATE_FROM_HANDLE_METHOD_CLONE,
                                              &s.ahb) != 0) {
             s.ahb = nullptr;
-            ALOGE("cannot wrap the input gralloc buffer");
+            const int *pi = src.handle->data;  // DIAG
+            ALOGE("cannot wrap the input gralloc buffer: desc %ux%u fmt %u usage 0x%" PRIx64
+                  " stride %u; handle numFds %d numInts %d fdsize %lld ints %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+                  desc.width, desc.height, desc.format, desc.usage, desc.stride,
+                  src.handle->numFds, src.handle->numInts, (long long)lseek(pi[0], 0, SEEK_END),
+                  pi[2], pi[3], pi[4], pi[5], pi[6], pi[7], pi[8], pi[9], pi[10], pi[11], pi[12], pi[13], pi[14], pi[15]);
             return false;
         }
         VkAndroidHardwareBufferFormatPropertiesANDROID fp = {
@@ -380,6 +415,108 @@ C2VencGpuConvert::SrcImg *C2VencGpuConvert::importSrc(const Src &src) {
     }
     mSrcCache.push_back(s);
     return &mSrcCache.back();
+}
+
+bool C2VencGpuConvert::importSrcDmaBuf(const Src &src, SrcImg &s) {
+    const private_handle_t *ph = reinterpret_cast<const private_handle_t *>(src.handle);
+    if (src.handle->numFds < 1 || ph->magic != private_handle_t::kMagic || ph->fd < 0) {
+        return false;
+    }
+    VkFormat format;
+    switch (ph->format) {
+        case HAL_PIXEL_FORMAT_RGBA_8888:
+        case HAL_PIXEL_FORMAT_RGBX_8888:
+            format = VK_FORMAT_R8G8B8A8_UNORM;
+            break;
+        case HAL_PIXEL_FORMAT_BGRA_8888:
+            format = VK_FORMAT_B8G8R8A8_UNORM;
+            break;
+        default:
+            return false;
+    }
+    const bool ubwc = ph->flags & (private_handle_t::PRIV_FLAGS_UBWC_ALIGNED |
+                                   private_handle_t::PRIV_FLAGS_UBWC_ALIGNED_PI);
+    // ph->width is the aligned width gralloc laid the buffer out with.
+    const uint64_t modifier = ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
+    const off_t fdSize = lseek(ph->fd, 0, SEEK_END);
+    if (fdSize <= 0) return false;
+
+    VkSubresourceLayout plane = {};
+    plane.offset = ph->offset;
+    plane.rowPitch = (VkDeviceSize)ph->width * 4;
+    VkImageDrmFormatModifierExplicitCreateInfoEXT mod = {
+            VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT};
+    mod.drmFormatModifier = modifier;
+    mod.drmFormatModifierPlaneCount = 1;
+    mod.pPlaneLayouts = &plane;
+    VkExternalMemoryImageCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                           &mod,
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+    VkImageCreateInfo ic = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext};
+    ic.imageType = VK_IMAGE_TYPE_2D;
+    ic.format = format;
+    ic.extent = {src.width, src.height, 1};
+    ic.mipLevels = 1;
+    ic.arrayLayers = 1;
+    ic.samples = VK_SAMPLE_COUNT_1_BIT;
+    ic.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    ic.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    ic.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult r = vkCreateImage(mDev, &ic, nullptr, &s.image);
+    if (r != VK_SUCCESS) {
+        ALOGW("dma-buf import: vkCreateImage(%s, pitch %u) failed: %d", ubwc ? "UBWC" : "linear",
+              (unsigned)plane.rowPitch, r);
+        s.image = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(mDev, s.image, &req);
+    VkMemoryFdPropertiesKHR fdp = {VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+    if (mGetFdProps(mDev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, ph->fd, &fdp) !=
+        VK_SUCCESS) {
+        return false;
+    }
+    const int32_t mt = memType(mPhys, req.memoryTypeBits & fdp.memoryTypeBits);
+    if (mt < 0 || req.size > (VkDeviceSize)fdSize) {
+        ALOGW("dma-buf import: image needs %" PRIu64 " bytes, buffer has %lld (mt %d)",
+              (uint64_t)req.size, (long long)fdSize, mt);
+        return false;
+    }
+    // A successful import takes ownership of the fd it is given.
+    const int fd = fcntl(ph->fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return false;
+    VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    ded.image = s.image;
+    VkImportMemoryFdInfoKHR imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, &ded,
+                                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd};
+    VkMemoryAllocateInfo ma = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
+    ma.allocationSize = req.size;
+    ma.memoryTypeIndex = (uint32_t)mt;
+    r = vkAllocateMemory(mDev, &ma, nullptr, &s.mem);
+    if (r != VK_SUCCESS) {
+        close(fd);
+        s.mem = VK_NULL_HANDLE;
+        ALOGW("dma-buf import: vkAllocateMemory failed: %d", r);
+        return false;
+    }
+    if (vkBindImageMemory(mDev, s.image, s.mem, 0) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vc = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vc.image = s.image;
+    vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vc.format = format;
+    vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(mDev, &vc, nullptr, &s.view) != VK_SUCCESS) {
+        s.view = VK_NULL_HANDLE;
+        return false;
+    }
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        ALOGI("input imported as dma-buf: %ux%u %s pitch %u, %lld bytes", src.width, src.height,
+              ubwc ? "UBWC" : "linear", (unsigned)plane.rowPitch, (long long)fdSize);
+    }
+    return true;
 }
 
 C2VencGpuConvert::DstBuf *C2VencGpuConvert::importDst(const Dst &dst) {
