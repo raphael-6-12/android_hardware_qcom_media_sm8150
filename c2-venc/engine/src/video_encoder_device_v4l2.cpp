@@ -2739,17 +2739,36 @@ bool venc_dev::venc_empty_buf(void *buffer, void *pmem_data_buf, unsigned index,
                         memset(&fmt, 0, sizeof(fmt));
                         fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 
+                        int halFormat = handle->format;
                         bool isUBWC = ((handle->flags & private_handle_t::PRIV_FLAGS_UBWC_ALIGNED ||
                                         handle->flags & private_handle_t::PRIV_FLAGS_UBWC_ALIGNED_PI) &&
                                        is_gralloc_source_ubwc);
+                        // The camera writes its video stream compressed only in its
+                        // lighter modes (1080p30); at 1080p60 and 4K it writes linear
+                        // Venus NV12 into the same UBWC-allocated buffer without
+                        // LINEAR_FORMAT. What tells the two apart is the UBWC
+                        // compression-ratio stats it attaches to every compressed
+                        // frame. Read UBWC from the camera only when they are there,
+                        // or Venus decodes linear NV12 as UBWC and encodes noise.
+                        if (isUBWC && (handle->usage & GRALLOC_USAGE_HW_CAMERA_WRITE) &&
+                            halFormat == HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC) {
+                            struct UBWCStats crStats[2];
+                            memset(crStats, 0, sizeof(crStats));
+                            if (getMetaData(handle, GET_UBWC_CR_STATS_INFO, (void *)crStats) != 0 ||
+                                !crStats[0].bDataValid) {
+                                DEBUG_PRINT_INFO("ENC_CONFIG: camera buffer without UBWC stats: linear NV12");
+                                isUBWC = false;
+                                halFormat = QOMX_COLOR_FORMATYUV420PackedSemiPlanar32m;
+                            }
+                        }
 
                         char grallocFormatStr[200];
-                        get_gralloc_format_as_string(grallocFormatStr, sizeof(grallocFormatStr), handle->format);
+                        get_gralloc_format_as_string(grallocFormatStr, sizeof(grallocFormatStr), halFormat);
                         DEBUG_PRINT_LOW("gralloc format 0x%x (%s) (%s)",
-                            handle->format, grallocFormatStr, isUBWC ? "UBWC" : "Linear");
+                            halFormat, grallocFormatStr, isUBWC ? "UBWC" : "Linear");
 
-                        if (m_codec == OMX_VIDEO_CodingHEVC && (handle->format == HAL_PIXEL_FORMAT_YCbCr_420_TP10_UBWC ||
-                            handle->format == HAL_PIXEL_FORMAT_YCbCr_420_P010_VENUS) &&
+                        if (m_codec == OMX_VIDEO_CodingHEVC && (halFormat == HAL_PIXEL_FORMAT_YCbCr_420_TP10_UBWC ||
+                            halFormat == HAL_PIXEL_FORMAT_YCbCr_420_P010_VENUS) &&
                             codec_profile.profile != V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)
                             {
                                 if (!venc_set_profile (OMX_VIDEO_HEVCProfileMain10)) {
@@ -2757,22 +2776,22 @@ bool venc_dev::venc_empty_buf(void *buffer, void *pmem_data_buf, unsigned index,
                                     return false;
                                 }
                             }
-                        if (handle->format == HAL_PIXEL_FORMAT_NV12_ENCODEABLE) {
+                        if (halFormat == HAL_PIXEL_FORMAT_NV12_ENCODEABLE) {
                             m_sVenc_cfg.inputformat = isUBWC ? V4L2_PIX_FMT_NV12_UBWC : V4L2_PIX_FMT_NV12;
                             DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = NV12 %s", isUBWC ? "UBWC" : "Linear");
-                        } else if (handle->format == HAL_PIXEL_FORMAT_NV12_HEIF) {
+                        } else if (halFormat == HAL_PIXEL_FORMAT_NV12_HEIF) {
                             m_sVenc_cfg.inputformat = V4L2_PIX_FMT_NV12_512;
                             DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = NV12_512");
-                        } else if (handle->format == HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC) {
+                        } else if (halFormat == HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC) {
                             m_sVenc_cfg.inputformat = V4L2_PIX_FMT_NV12_UBWC;
                             DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = NV12_UBWC");
-                        } else if (handle->format == VIDC_HAL_PIXEL_FORMAT_NV12_LINEAR_FLEX) {
+                        } else if (halFormat == VIDC_HAL_PIXEL_FORMAT_NV12_LINEAR_FLEX) {
                              m_sVenc_cfg.inputformat = V4L2_PIX_FMT_NV12;
                              DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = NV12 FLEX");
-                        } else if (handle->format == VIDC_HAL_PIXEL_FORMAT_NV12_UBWC_FLEX) {
+                        } else if (halFormat == VIDC_HAL_PIXEL_FORMAT_NV12_UBWC_FLEX) {
                             m_sVenc_cfg.inputformat = V4L2_PIX_FMT_NV12_UBWC;
                             DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = NV12 UBWC FLEX");
-                        } else if (handle->format == HAL_PIXEL_FORMAT_RGBA_8888) {
+                        } else if (halFormat == HAL_PIXEL_FORMAT_RGBA_8888) {
                             // In case of RGB, conversion to YUV is handled within encoder.
                             // Disregard the Colorspace in gralloc-handle in case of RGB and use
                             //   [a] 601 for non-UBWC case : C2D output is (apparently) 601-LR
@@ -2784,16 +2803,16 @@ bool venc_dev::venc_empty_buf(void *buffer, void *pmem_data_buf, unsigned index,
                             colorData.matrixCoefficients = MatrixCoEff_BT601_6_525;
                             m_sVenc_cfg.inputformat = isUBWC ? V4L2_PIX_FMT_RGBA8888_UBWC : V4L2_PIX_FMT_RGB32;
                             DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = RGBA8888 %s", isUBWC ? "UBWC" : "Linear");
-                        } else if (handle->format == QOMX_COLOR_FORMATYUV420PackedSemiPlanar32m) {
+                        } else if (halFormat == QOMX_COLOR_FORMATYUV420PackedSemiPlanar32m) {
                             m_sVenc_cfg.inputformat = V4L2_PIX_FMT_NV12;
                             DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = NV12 Linear");
-                        } else if (handle->format == HAL_PIXEL_FORMAT_YCbCr_420_TP10_UBWC ||
-                                   handle->format == HAL_PIXEL_FORMAT_YCbCr_420_P010_VENUS) {
+                        } else if (halFormat == HAL_PIXEL_FORMAT_YCbCr_420_TP10_UBWC ||
+                                   halFormat == HAL_PIXEL_FORMAT_YCbCr_420_P010_VENUS) {
                             if (((m_codec == OMX_VIDEO_CodingHEVC) &&
                                  (codec_profile.profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)) ||
                                      (csc_enable == true)) {
                                 m_sVenc_cfg.inputformat =
-                                    (handle->format == HAL_PIXEL_FORMAT_YCbCr_420_TP10_UBWC)?
+                                    (halFormat == HAL_PIXEL_FORMAT_YCbCr_420_TP10_UBWC)?
                                              V4L2_PIX_FMT_NV12_TP10_UBWC :
                                              V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS;
                                 DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = 10bit");
@@ -2813,11 +2832,11 @@ bool venc_dev::venc_empty_buf(void *buffer, void *pmem_data_buf, unsigned index,
                             } else {
                                 DEBUG_PRINT_INFO("Encoding in HLG mode");
                             }
-                        } else if (handle->format == QOMX_COLOR_FormatYVU420SemiPlanar) {
+                        } else if (halFormat == QOMX_COLOR_FormatYVU420SemiPlanar) {
                            m_sVenc_cfg.inputformat = V4L2_PIX_FMT_NV21;
                            DEBUG_PRINT_INFO("ENC_CONFIG: Input Color = NV21 Linear");
                         } else {
-                            DEBUG_PRINT_ERROR("Color format is not recoganized. Format 0x%X", handle->format);
+                            DEBUG_PRINT_ERROR("Color format is not recoganized. Format 0x%X", halFormat);
                             return false;
                         }
 
