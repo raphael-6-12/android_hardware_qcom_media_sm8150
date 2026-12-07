@@ -1,0 +1,15 @@
+<!--
+  HIDL 1.2, as for c2-venc (see c2_manifest_sm8150_venc.xml for why 1.2 and
+  why the instance name must match default[0-9]*).
+-->
+<manifest version="1.0" type="device">
+    <hal format="hidl">
+        <name>android.hardware.media.c2</name>
+        <transport>hwbinder</transport>
+        <version>1.2</version>
+        <interface>
+            <name>IComponentStore</name>
+            <instance>default3</instance>
+        </interface>
+    </hal>
+</manifest>

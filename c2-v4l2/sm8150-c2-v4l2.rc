@@ -1,0 +1,12 @@
+# Codec2 HAL service for external/v4l2_codec2 on /dev/video8.
+#
+# User mediacodec (the domain is mediacodec via mediacodec_exec) but without the
+# camera group: v4l2_codec2 probes /dev/video0-9, and video0-2 are the rotator
+# and camera nodes (system:camera). ueventd gives only video8 to mediacodec, so
+# the probe cannot open, and on close disturb, the camera request manager.
+service vendor-sm8150-c2-v4l2-hal /vendor/bin/hw/sm8150-c2-v4l2-service
+    class hal
+    user mediacodec
+    group mediadrm drmrpc
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh
