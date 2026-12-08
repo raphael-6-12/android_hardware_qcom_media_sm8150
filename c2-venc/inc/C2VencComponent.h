@@ -124,6 +124,7 @@ private:
     bool mYuvChecked;
     bool mYuvCopy;
     bool mYuvNv21;
+    bool mYuvPlanar = false;   // I420/YV12 input, converted to NV12
     bool mConversionNeeded;
     uint32_t mConvSrcFormat;
     std::vector<venc_ion> mStageIon;
@@ -144,6 +145,14 @@ private:
     bool mOutputsSeeded;
     // Input frames in flight: driver-echoed timestamp -> C2 frameIndex.
     std::map<int64_t, uint64_t> mInFlight;
+    // End of stream. Venus answers an input EOS with a zero-length EOS buffer
+    // after the last frame. An empty EOS work waits for that buffer; an EOS
+    // that came on a frame flags that frame's output instead.
+    bool mEosPendingEmpty = false;
+    uint32_t mDelivering = 0;   // frames between mInFlight.erase() and finish()
+    uint64_t mEosFrameIndex = 0;
+    bool mEosOnFrame = false;
+    int64_t mEosTs = 0;
     uint32_t mInNext;          // ring over [0, mInBufCount)
     uint32_t mInFlightCount;
 

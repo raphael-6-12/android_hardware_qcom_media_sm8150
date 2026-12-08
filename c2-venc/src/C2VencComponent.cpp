@@ -46,6 +46,13 @@
 namespace android {
 
 namespace {
+// Per-frame ETB/FBD logging, for debugging: setprop debug.c2venc.verbose 1
+bool verboseLog() {
+    return property_get_bool("debug.c2venc.verbose", false);
+}
+}  // namespace
+
+namespace {
 constexpr char COMPONENT_NAME_AVC[] = "c2.sm8150.avc.encoder";
 constexpr char COMPONENT_NAME_HEVC[] = "c2.sm8150.hevc.encoder";
 // Spelled out rather than pulled from MediaDefs.h: they are the only symbols
@@ -105,6 +112,7 @@ public:
         addParameter(DefineParam(mSize, C2_PARAMKEY_PICTURE_SIZE)
                              .withDefault(new C2StreamPictureSizeInfo::input(0u, 176, 144))
                              .withFields({
+                                     // msm_vidc on sm8150: 128x128 minimum (CAP_FRAME_WIDTH/HEIGHT).
                                      C2F(mSize, width).inRange(96, 4096, 2),
                                      C2F(mSize, height).inRange(96, 4096, 2),
                              })
@@ -121,6 +129,53 @@ public:
                              .withDefault(new C2StreamBitrateInfo::output(0u, kDefaultBitrate))
                              .withFields({C2F(mBitrate, value).inRange(4096, 160000000)})
                              .withSetter(Setter<decltype(*mBitrate)>::StrictValueWithNoDeps)
+                             .build());
+
+        addParameter(
+                DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
+                        .withDefault(new C2StreamColorAspectsInfo::input(
+                                0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,
+                                C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+                        .withFields({C2F(mColorAspects, range)
+                                             .inRange(C2Color::RANGE_UNSPECIFIED,
+                                                      C2Color::RANGE_OTHER),
+                                     C2F(mColorAspects, primaries)
+                                             .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                                                      C2Color::PRIMARIES_OTHER),
+                                     C2F(mColorAspects, transfer)
+                                             .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                                                      C2Color::TRANSFER_OTHER),
+                                     C2F(mColorAspects, matrix)
+                                             .inRange(C2Color::MATRIX_UNSPECIFIED,
+                                                      C2Color::MATRIX_OTHER)})
+                        .withSetter(ColorAspectsSetter)
+                        .build());
+
+        // What goes into the bitstream VUI: the client's aspects.
+        addParameter(
+                DefineParam(mCodedColorAspects, C2_PARAMKEY_VUI_COLOR_ASPECTS)
+                        .withDefault(new C2StreamColorAspectsInfo::output(
+                                0u, C2Color::RANGE_LIMITED, C2Color::PRIMARIES_UNSPECIFIED,
+                                C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+                        .withFields({C2F(mCodedColorAspects, range)
+                                             .inRange(C2Color::RANGE_UNSPECIFIED,
+                                                      C2Color::RANGE_OTHER),
+                                     C2F(mCodedColorAspects, primaries)
+                                             .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                                                      C2Color::PRIMARIES_OTHER),
+                                     C2F(mCodedColorAspects, transfer)
+                                             .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                                                      C2Color::TRANSFER_OTHER),
+                                     C2F(mCodedColorAspects, matrix)
+                                             .inRange(C2Color::MATRIX_UNSPECIFIED,
+                                                      C2Color::MATRIX_OTHER)})
+                        .withSetter(CodedColorAspectsSetter, mColorAspects)
+                        .build());
+
+        addParameter(DefineParam(mRequestSync, C2_PARAMKEY_REQUEST_SYNC_FRAME)
+                             .withDefault(new C2StreamRequestSyncFrameTuning::output(0u, C2_FALSE))
+                             .withFields({C2F(mRequestSync, value).oneOf({C2_FALSE, C2_TRUE})})
+                             .withSetter(Setter<decltype(*mRequestSync)>::NonStrictValueWithNoDeps)
                              .build());
 
         addParameter(DefineParam(mSyncFramePeriod, C2_PARAMKEY_SYNC_FRAME_INTERVAL)
@@ -140,9 +195,11 @@ public:
                             .withFields({
                                     C2F(mProfileLevel, profile).oneOf({PROFILE_HEVC_MAIN}),
                                     C2F(mProfileLevel, level)
-                                            .oneOf({LEVEL_HEVC_MAIN_3, LEVEL_HEVC_MAIN_3_1,
-                                                    LEVEL_HEVC_MAIN_4, LEVEL_HEVC_MAIN_4_1,
-                                                    LEVEL_HEVC_MAIN_5, LEVEL_HEVC_MAIN_5_1}),
+                                            .oneOf({LEVEL_HEVC_MAIN_1, LEVEL_HEVC_MAIN_2,
+                                                    LEVEL_HEVC_MAIN_2_1, LEVEL_HEVC_MAIN_3,
+                                                    LEVEL_HEVC_MAIN_3_1, LEVEL_HEVC_MAIN_4,
+                                                    LEVEL_HEVC_MAIN_4_1, LEVEL_HEVC_MAIN_5,
+                                                    LEVEL_HEVC_MAIN_5_1, LEVEL_HEVC_MAIN_5_2}),
                             })
                             .withSetter(HevcProfileLevelSetter, mSize, mFrameRate, mBitrate)
                             .build());
@@ -155,15 +212,38 @@ public:
                                     C2F(mProfileLevel, profile)
                                             .oneOf({PROFILE_AVC_CONSTRAINED_BASELINE,
                                                     PROFILE_AVC_BASELINE, PROFILE_AVC_MAIN,
+                                                    PROFILE_AVC_CONSTRAINED_HIGH,
                                                     PROFILE_AVC_HIGH}),
                                     C2F(mProfileLevel, level)
-                                            .oneOf({LEVEL_AVC_3, LEVEL_AVC_3_1, LEVEL_AVC_3_2,
-                                                    LEVEL_AVC_4, LEVEL_AVC_4_1, LEVEL_AVC_4_2,
-                                                    LEVEL_AVC_5, LEVEL_AVC_5_1}),
+                                            .oneOf({LEVEL_AVC_1, LEVEL_AVC_1B, LEVEL_AVC_1_1,
+                                                    LEVEL_AVC_1_2, LEVEL_AVC_1_3, LEVEL_AVC_2,
+                                                    LEVEL_AVC_2_1, LEVEL_AVC_2_2, LEVEL_AVC_3,
+                                                    LEVEL_AVC_3_1, LEVEL_AVC_3_2, LEVEL_AVC_4,
+                                                    LEVEL_AVC_4_1, LEVEL_AVC_4_2, LEVEL_AVC_5,
+                                                    LEVEL_AVC_5_1, LEVEL_AVC_5_2}),
                             })
                             .withSetter(ProfileLevelSetter, mSize, mFrameRate, mBitrate)
                             .build());
         }
+    }
+
+    static C2R ColorAspectsSetter(bool mayBlock, C2P<C2StreamColorAspectsInfo::input> &me) {
+        (void)mayBlock;
+        if (me.v.range > C2Color::RANGE_OTHER) me.set().range = C2Color::RANGE_OTHER;
+        if (me.v.primaries > C2Color::PRIMARIES_OTHER) me.set().primaries = C2Color::PRIMARIES_OTHER;
+        if (me.v.transfer > C2Color::TRANSFER_OTHER) me.set().transfer = C2Color::TRANSFER_OTHER;
+        if (me.v.matrix > C2Color::MATRIX_OTHER) me.set().matrix = C2Color::MATRIX_OTHER;
+        return C2R::Ok();
+    }
+
+    static C2R CodedColorAspectsSetter(bool mayBlock, C2P<C2StreamColorAspectsInfo::output> &me,
+                                       const C2P<C2StreamColorAspectsInfo::input> &coded) {
+        (void)mayBlock;
+        me.set().range = coded.v.range;
+        me.set().primaries = coded.v.primaries;
+        me.set().transfer = coded.v.transfer;
+        me.set().matrix = coded.v.matrix;
+        return C2R::Ok();
     }
 
     static C2R SizeSetter(bool mayBlock, const C2P<C2StreamPictureSizeInfo::input> &oldMe,
@@ -186,15 +266,40 @@ public:
                                   const C2P<C2StreamFrameRateInfo::output> &frameRate,
                                   const C2P<C2StreamBitrateInfo::output> &bitrate) {
         (void)mayBlock;
-        (void)size;
-        (void)frameRate;
-        (void)bitrate;
         if (!me.F(me.v.profile).supportsAtAll(me.v.profile)) {
             me.set().profile = PROFILE_AVC_CONSTRAINED_BASELINE;
         }
-        if (!me.F(me.v.level).supportsAtAll(me.v.level)) {
-            me.set().level = LEVEL_AVC_4_1;
+        // H.264 Table A-1: MaxMBPS, MaxFS (macroblocks), MaxBR (kbit/s).
+        struct Limit { C2Config::level_t level; uint32_t mbps, fs, br; };
+        static const Limit kLimits[] = {
+                {LEVEL_AVC_1, 1485, 99, 64},          {LEVEL_AVC_1B, 1485, 99, 128},
+                {LEVEL_AVC_1_1, 3000, 396, 192},      {LEVEL_AVC_1_2, 6000, 396, 384},
+                {LEVEL_AVC_1_3, 11880, 396, 768},     {LEVEL_AVC_2, 11880, 396, 2000},
+                {LEVEL_AVC_2_1, 19800, 792, 4000},    {LEVEL_AVC_2_2, 20250, 1620, 4000},
+                {LEVEL_AVC_3, 40500, 1620, 10000},    {LEVEL_AVC_3_1, 108000, 3600, 14000},
+                {LEVEL_AVC_3_2, 216000, 5120, 20000}, {LEVEL_AVC_4, 245760, 8192, 20000},
+                {LEVEL_AVC_4_1, 245760, 8192, 50000}, {LEVEL_AVC_4_2, 522240, 8704, 50000},
+                {LEVEL_AVC_5, 589824, 22080, 135000}, {LEVEL_AVC_5_1, 983040, 36864, 240000},
+                {LEVEL_AVC_5_2, 2073600, 36864, 240000},
+        };
+        const uint32_t mbs = ((size.v.width + 15) / 16) * ((size.v.height + 15) / 16);
+        const uint32_t mbps = (uint32_t)(mbs * (double)frameRate.v.value);
+        const uint32_t kbps = (bitrate.v.value + 999) / 1000;
+        const bool levelOk = me.F(me.v.level).supportsAtAll(me.v.level);
+        bool reached = false;
+        for (const Limit &l : kLimits) {
+            if (levelOk && l.level == me.v.level) {
+                reached = true;
+            }
+            if (mbps <= l.mbps && mbs <= l.fs && kbps <= l.br) {
+                // The lowest level that fits, unless the client asked for a higher one.
+                if (!levelOk || reached) {
+                    me.set().level = l.level;
+                }
+                return C2R::Ok();
+            }
         }
+        me.set().level = LEVEL_AVC_5_2;
         return C2R::Ok();
     }
 
@@ -203,15 +308,40 @@ public:
                                       const C2P<C2StreamFrameRateInfo::output> &frameRate,
                                       const C2P<C2StreamBitrateInfo::output> &bitrate) {
         (void)mayBlock;
-        (void)size;
-        (void)frameRate;
-        (void)bitrate;
         if (!me.F(me.v.profile).supportsAtAll(me.v.profile)) {
             me.set().profile = PROFILE_HEVC_MAIN;
         }
-        if (!me.F(me.v.level).supportsAtAll(me.v.level)) {
-            me.set().level = LEVEL_HEVC_MAIN_4_1;
+        // H.265 Table A.8 (Main tier): MaxLumaPs, MaxLumaSr, MaxBR (kbit/s).
+        struct Limit { C2Config::level_t level; uint64_t ps, sr; uint32_t br; };
+        static const Limit kLimits[] = {
+                {LEVEL_HEVC_MAIN_1, 36864, 552960, 128},
+                {LEVEL_HEVC_MAIN_2, 122880, 3686400, 1500},
+                {LEVEL_HEVC_MAIN_2_1, 245760, 7372800, 3000},
+                {LEVEL_HEVC_MAIN_3, 552960, 16588800, 6000},
+                {LEVEL_HEVC_MAIN_3_1, 983040, 33177600, 10000},
+                {LEVEL_HEVC_MAIN_4, 2228224, 66846720, 12000},
+                {LEVEL_HEVC_MAIN_4_1, 2228224, 133693440, 20000},
+                {LEVEL_HEVC_MAIN_5, 8912896, 267386880, 25000},
+                {LEVEL_HEVC_MAIN_5_1, 8912896, 534773760, 40000},
+                {LEVEL_HEVC_MAIN_5_2, 8912896, 1069547520, 60000},
+        };
+        const uint64_t ps = (uint64_t)size.v.width * size.v.height;
+        const uint64_t sr = (uint64_t)(ps * (double)frameRate.v.value);
+        const uint32_t kbps = (bitrate.v.value + 999) / 1000;
+        const bool levelOk = me.F(me.v.level).supportsAtAll(me.v.level);
+        bool reached = false;
+        for (const Limit &l : kLimits) {
+            if (levelOk && l.level == me.v.level) {
+                reached = true;
+            }
+            if (ps <= l.ps && sr <= l.sr && kbps <= l.br) {
+                if (!levelOk || reached) {
+                    me.set().level = l.level;
+                }
+                return C2R::Ok();
+            }
         }
+        me.set().level = LEVEL_HEVC_MAIN_5_2;
         return C2R::Ok();
     }
 
@@ -221,6 +351,12 @@ public:
     uint32_t getBitrate() const { return mBitrate->value; }
     float getFrameRate() const { return mFrameRate->value; }
     uint32_t getSyncFramePeriod() const { return mSyncFramePeriod->value; }
+    std::shared_ptr<C2StreamColorAspectsInfo::input> getColorAspects() const {
+        return mColorAspects;
+    }
+    std::shared_ptr<C2StreamRequestSyncFrameTuning::output> getRequestSync_l() const {
+        return mRequestSync;
+    }
     std::shared_ptr<C2StreamProfileLevelInfo::output> getProfileLevel() const {
         return mProfileLevel;
     }
@@ -232,8 +368,65 @@ private:
     std::shared_ptr<C2StreamFrameRateInfo::output> mFrameRate;
     std::shared_ptr<C2StreamBitrateInfo::output> mBitrate;
     std::shared_ptr<C2StreamSyncFrameIntervalTuning::output> mSyncFramePeriod;
+    std::shared_ptr<C2StreamRequestSyncFrameTuning::output> mRequestSync;
+    std::shared_ptr<C2StreamColorAspectsInfo::input> mColorAspects;
+    std::shared_ptr<C2StreamColorAspectsInfo::output> mCodedColorAspects;
     std::shared_ptr<C2StreamProfileLevelInfo::output> mProfileLevel;
 };
+
+namespace {
+
+OMX_U32 avcProfileToOmx(C2Config::profile_t p) {
+    switch (p) {
+        case PROFILE_AVC_BASELINE: return OMX_VIDEO_AVCProfileBaseline;
+        case PROFILE_AVC_MAIN: return OMX_VIDEO_AVCProfileMain;
+        case PROFILE_AVC_HIGH: return OMX_VIDEO_AVCProfileHigh;
+        case PROFILE_AVC_CONSTRAINED_HIGH: return QOMX_VIDEO_AVCProfileConstrainedHigh;
+        case PROFILE_AVC_CONSTRAINED_BASELINE:
+        default: return QOMX_VIDEO_AVCProfileConstrainedBaseline;
+    }
+}
+
+OMX_U32 avcLevelToOmx(C2Config::level_t l) {
+    switch (l) {
+        case LEVEL_AVC_1: return OMX_VIDEO_AVCLevel1;
+        case LEVEL_AVC_1B: return OMX_VIDEO_AVCLevel1b;
+        case LEVEL_AVC_1_1: return OMX_VIDEO_AVCLevel11;
+        case LEVEL_AVC_1_2: return OMX_VIDEO_AVCLevel12;
+        case LEVEL_AVC_1_3: return OMX_VIDEO_AVCLevel13;
+        case LEVEL_AVC_2: return OMX_VIDEO_AVCLevel2;
+        case LEVEL_AVC_2_1: return OMX_VIDEO_AVCLevel21;
+        case LEVEL_AVC_2_2: return OMX_VIDEO_AVCLevel22;
+        case LEVEL_AVC_3: return OMX_VIDEO_AVCLevel3;
+        case LEVEL_AVC_3_1: return OMX_VIDEO_AVCLevel31;
+        case LEVEL_AVC_3_2: return OMX_VIDEO_AVCLevel32;
+        case LEVEL_AVC_4: return OMX_VIDEO_AVCLevel4;
+        case LEVEL_AVC_4_2: return OMX_VIDEO_AVCLevel42;
+        case LEVEL_AVC_5: return OMX_VIDEO_AVCLevel5;
+        case LEVEL_AVC_5_1: return OMX_VIDEO_AVCLevel51;
+        case LEVEL_AVC_5_2: return OMX_VIDEO_AVCLevel52;
+        case LEVEL_AVC_4_1:
+        default: return OMX_VIDEO_AVCLevel41;
+    }
+}
+
+OMX_U32 hevcLevelToOmx(C2Config::level_t l) {
+    switch (l) {
+        case LEVEL_HEVC_MAIN_1: return OMX_VIDEO_HEVCMainTierLevel1;
+        case LEVEL_HEVC_MAIN_2: return OMX_VIDEO_HEVCMainTierLevel2;
+        case LEVEL_HEVC_MAIN_2_1: return OMX_VIDEO_HEVCMainTierLevel21;
+        case LEVEL_HEVC_MAIN_3: return OMX_VIDEO_HEVCMainTierLevel3;
+        case LEVEL_HEVC_MAIN_3_1: return OMX_VIDEO_HEVCMainTierLevel31;
+        case LEVEL_HEVC_MAIN_4: return OMX_VIDEO_HEVCMainTierLevel4;
+        case LEVEL_HEVC_MAIN_5: return OMX_VIDEO_HEVCMainTierLevel5;
+        case LEVEL_HEVC_MAIN_5_1: return OMX_VIDEO_HEVCMainTierLevel51;
+        case LEVEL_HEVC_MAIN_5_2: return OMX_VIDEO_HEVCMainTierLevel52;
+        case LEVEL_HEVC_MAIN_4_1:
+        default: return OMX_VIDEO_HEVCMainTierLevel41;
+    }
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Component
@@ -431,6 +624,8 @@ bool C2VencComponent::checkYuvLayout(const C2ConstGraphicBlock &block) {
     const bool semiPlanar = up.colInc == 2 && vp.colInc == 2 && up.rowInc == vp.rowInc;
     const bool nv12 = semiPlanar && vOff == uOff + 1;
     const bool nv21 = semiPlanar && uOff == vOff + 1;
+    // I420/YV12 (flexible YUV420 from ByteBuffer clients): separate U and V planes.
+    const bool planar = up.colInc == 1 && vp.colInc == 1;
 
     const uint32_t w = mIntf->getWidth(), h = mIntf->getHeight();
     const int32_t vYStride = VENUS_Y_STRIDE(COLOR_FMT_NV12, w);
@@ -442,9 +637,10 @@ bool C2VencComponent::checkYuvLayout(const C2ConstGraphicBlock &block) {
     ALOGI("input YUV layout %ux%u: y stride %d, uv stride %d, uv offset %td, %s; "
           "Venus wants y stride %d, uv offset %td -> %s",
           w, h, yp.rowInc, up.rowInc, nv21 ? vOff : uOff,
-          nv12 ? "NV12" : nv21 ? "NV21" : "other", vYStride, (ptrdiff_t)vYStride * vYScan,
-          venus ? "direct" : (nv12 || nv21) ? "repack" : "unsupported, direct");
-    if (venus || !(nv12 || nv21)) {
+          nv12 ? "NV12" : nv21 ? "NV21" : planar ? "planar" : "other", vYStride,
+          (ptrdiff_t)vYStride * vYScan,
+          venus ? "direct" : (nv12 || nv21 || planar) ? "repack" : "unsupported, direct");
+    if (venus || !(nv12 || nv21 || planar)) {
         return true;
     }
     if (!allocStaging()) {
@@ -454,6 +650,7 @@ bool C2VencComponent::checkYuvLayout(const C2ConstGraphicBlock &block) {
     mConversionNeeded = false;
     mYuvCopy = true;
     mYuvNv21 = nv21;
+    mYuvPlanar = planar;
     return true;
 }
 
@@ -633,13 +830,18 @@ c2_status_t C2VencComponent::configureEngine() {
     memset(&profileLevel, 0, sizeof(profileLevel));
     profileLevel.nSize = sizeof(profileLevel);
     profileLevel.nPortIndex = 1;  // PORT_INDEX_OUT
+    // What the client configured (the interface setters raised the level to
+    // what size, frame rate and bitrate need).
+    const std::shared_ptr<C2StreamProfileLevelInfo::output> pl = mIntf->getProfileLevel();
     if (mIntf->getCodec() == Codec::HEVC) {
         profileLevel.eProfile = OMX_VIDEO_HEVCProfileMain;
-        profileLevel.eLevel = OMX_VIDEO_HEVCMainTierLevel41;
+        profileLevel.eLevel = hevcLevelToOmx(pl->level);
     } else {
-        profileLevel.eProfile = OMX_VIDEO_AVCProfileHigh;
-        profileLevel.eLevel = OMX_VIDEO_AVCLevel41;
+        profileLevel.eProfile = avcProfileToOmx(pl->profile);
+        profileLevel.eLevel = avcLevelToOmx(pl->level);
     }
+    ALOGI("profile 0x%x level 0x%x (C2 0x%x/0x%x)", (unsigned)profileLevel.eProfile,
+          (unsigned)profileLevel.eLevel, (unsigned)pl->profile, (unsigned)pl->level);
     if (!mDev->venc_set_param(&profileLevel, OMX_IndexParamVideoProfileLevelCurrent)) {
         ALOGE("venc_set_param(profile/level) failed");
         return C2_CORRUPTED;
@@ -684,6 +886,27 @@ c2_status_t C2VencComponent::configureEngine() {
     if (!mDev->venc_set_param(&bitrate, OMX_IndexParamVideoBitrate)) {
         ALOGE("venc_set_param(bitrate) failed");
         return C2_CORRUPTED;
+    }
+
+    // Color aspects for the VUI. C2Color and ColorAspects share their values.
+    const std::shared_ptr<C2StreamColorAspectsInfo::input> ca = mIntf->getColorAspects();
+    if (ca && (ca->range != C2Color::RANGE_UNSPECIFIED ||
+               ca->primaries != C2Color::PRIMARIES_UNSPECIFIED ||
+               ca->transfer != C2Color::TRANSFER_UNSPECIFIED ||
+               ca->matrix != C2Color::MATRIX_UNSPECIFIED)) {
+        DescribeColorAspectsParams aspects;
+        memset(&aspects, 0, sizeof(aspects));
+        aspects.nSize = sizeof(aspects);
+        aspects.nPortIndex = 1;  // PORT_INDEX_OUT
+        aspects.sAspects.mRange = (ColorAspects::Range)ca->range;
+        aspects.sAspects.mPrimaries = (ColorAspects::Primaries)ca->primaries;
+        aspects.sAspects.mTransfer = (ColorAspects::Transfer)ca->transfer;
+        aspects.sAspects.mMatrixCoeffs = (ColorAspects::MatrixCoeffs)ca->matrix;
+        if (!mDev->venc_set_config(&aspects,
+                                   (OMX_INDEXTYPE)OMX_QTIIndexConfigDescribeColorAspects)) {
+            ALOGW("color aspects r%u p%u t%u m%u rejected", (unsigned)ca->range,
+                  (unsigned)ca->primaries, (unsigned)ca->transfer, (unsigned)ca->matrix);
+        }
     }
 
     // Re-query now that both ports carry real geometry. The first query (before
@@ -735,6 +958,7 @@ void C2VencComponent::closeEngine() {
     mYuvChecked = false;
     mYuvCopy = false;
     mYuvNv21 = false;
+    mYuvPlanar = false;
     if (mDev == nullptr) {
         return;
     }
@@ -769,9 +993,12 @@ c2_status_t C2VencComponent::onStop() {
         mDev->venc_stop_done();
         mStreaming = false;
     }
+    mSawInputEos = false;
     {
         std::lock_guard<std::mutex> lock(mLock);
         mInFlight.clear();
+        mEosPendingEmpty = false;
+        mEosOnFrame = false;
         mInFlightCount = 0;
         mInNext = 0;
         mOutSlots.clear();
@@ -803,6 +1030,8 @@ c2_status_t C2VencComponent::onFlush_sm() {
     {
         std::lock_guard<std::mutex> lock(mLock);
         mInFlight.clear();
+        mEosPendingEmpty = false;
+        mEosOnFrame = false;
         mInFlightCount = 0;
         mOutSlots.clear();
         mOutputsSeeded = false;
@@ -891,10 +1120,32 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
     }
 
     const bool eos = (work->input.flags & C2FrameData::FLAG_END_OF_STREAM) != 0;
+    if (verboseLog()) {
+        ALOGI("work frame %llu ts %lld flags 0x%x buffers %zu",
+              (unsigned long long)work->input.ordinal.frameIndex.peeku(),
+              (long long)work->input.ordinal.timestamp.peekll(), work->input.flags,
+              work->input.buffers.size());
+    }
     if (work->input.buffers.empty()) {
         if (eos) {
             mSawInputEos = true;
-            mDev->venc_handle_empty_eos_buffer();
+            bool wait = false;
+            {
+                std::lock_guard<std::mutex> lock(mLock);
+                // Frames still to come out: the EOS must follow them, so this
+                // work completes when Venus returns its EOS buffer.
+                // mDelivering: a frame already taken off mInFlight whose
+                // onWorkDone has not been sent yet must still come first.
+                if (!mInFlight.empty() || mDelivering > 0) {
+                    mEosPendingEmpty = true;
+                    mEosFrameIndex = work->input.ordinal.frameIndex.peeku();
+                    wait = true;
+                }
+            }
+            if (wait) {
+                mDev->venc_handle_empty_eos_buffer();
+                return;
+            }
         }
         work->workletsProcessed = 1u;
         return;
@@ -1061,7 +1312,12 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
         const uint8_t *srcY = view.data()[C2PlanarLayout::PLANE_Y];
         const int srcYStride = layout.planes[C2PlanarLayout::PLANE_Y].rowInc;
         const int srcUvStride = layout.planes[C2PlanarLayout::PLANE_U].rowInc;
-        if (mYuvNv21) {
+        if (mYuvPlanar) {
+            libyuv::I420ToNV12(srcY, srcYStride, view.data()[C2PlanarLayout::PLANE_U],
+                               srcUvStride, view.data()[C2PlanarLayout::PLANE_V],
+                               layout.planes[C2PlanarLayout::PLANE_V].rowInc, dstY,
+                               (int)mStageYStride, dstUV, (int)mStageUvStride, w, h);
+        } else if (mYuvNv21) {
             libyuv::NV21ToNV12(srcY, srcYStride, view.data()[C2PlanarLayout::PLANE_V],
                                srcUvStride, dstY, (int)mStageYStride, dstUV,
                                (int)mStageUvStride, w, h);
@@ -1081,9 +1337,33 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
         inHdr->nAllocLen = sz;
     }
 
+    // A sync frame requested with setParameters(): the next frame is an IDR.
+    {
+        std::unique_lock<std::mutex> ilock = mIntf->lock();
+        std::shared_ptr<C2StreamRequestSyncFrameTuning::output> requestSync =
+                mIntf->getRequestSync_l();
+        ilock.unlock();
+        if (requestSync && requestSync->value) {
+            C2StreamRequestSyncFrameTuning::output clearSync(0u, C2_FALSE);
+            std::vector<std::unique_ptr<C2SettingResult>> failures;
+            mIntf->config({&clearSync}, C2_MAY_BLOCK, &failures);
+            OMX_CONFIG_INTRAREFRESHVOPTYPE idr;
+            memset(&idr, 0, sizeof(idr));
+            idr.nSize = sizeof(idr);
+            idr.nPortIndex = 1;  // PORT_INDEX_OUT
+            idr.IntraRefreshVOP = OMX_TRUE;
+            if (!mDev->venc_set_config(&idr, OMX_IndexConfigVideoIntraVOPRefresh)) {
+                ALOGW("sync frame request at ts %lld rejected", (long long)ts);
+            }
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(mLock);
         mInFlight[ts] = frameIndex;
+        if (eos) {
+            mEosOnFrame = true;
+            mEosTs = ts;
+        }
     }
     if (!mDev->venc_empty_buf(inHdr, nullptr, in, submitFd)) {
         ALOGE("venc_empty_buf failed (slot %u ts %lld)", in, (long long)ts);
@@ -1095,9 +1375,7 @@ void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
         work->result = C2_CORRUPTED;
         return;
     }
-    ALOGV("ETB slot %u ts %lld frame %llu fd %d len %u", in, (long long)ts,
-          (unsigned long long)frameIndex, submitFd, (unsigned)inHdr->nFilledLen);
-    if (frameIndex < 3) {
+    if (frameIndex < 3 || verboseLog() || eos) {
         ALOGI("ETB slot %u ts %lld frame %llu fd %d len %u", in, (long long)ts,
               (unsigned long long)frameIndex, submitFd, (unsigned)inHdr->nFilledLen);
     }
@@ -1153,8 +1431,10 @@ void C2VencComponent::onOutputDone(OMX_BUFFERHEADERTYPE *hdr, const ::venc_msg &
         ALOGI("FBD slot %u len %zu off %zu ts %lld flags 0x%lx%s%s", slot, len, off,
               (long long)ts, msg.buf.flags, csd ? " CSD" : "", eos ? " EOS" : "");
     } else {
-        ALOGV("FBD slot %u len %zu off %zu ts %lld flags 0x%lx", slot, len, off, (long long)ts,
-              msg.buf.flags);
+        if (verboseLog()) {
+            ALOGI("FBD slot %u len %zu off %zu ts %lld flags 0x%lx", slot, len, off,
+                  (long long)ts, msg.buf.flags);
+        }
     }
 
     if (block && csd && len > 0) {
@@ -1170,6 +1450,7 @@ void C2VencComponent::onOutputDone(OMX_BUFFERHEADERTYPE *hdr, const ::venc_msg &
     } else if (block && len > 0) {
         uint64_t frameIndex = 0;
         bool found = false;
+        bool frameEos = false;
         std::unique_ptr<C2StreamInitDataInfo::output> csdOut;
         {
             std::lock_guard<std::mutex> lock(mLock);
@@ -1179,37 +1460,76 @@ void C2VencComponent::onOutputDone(OMX_BUFFERHEADERTYPE *hdr, const ::venc_msg &
             }
             if (it != mInFlight.end()) {
                 frameIndex = it->second;
+                // The frame that carried the input EOS ends the stream, whether
+                // or not Venus flags it; a pending empty EOS work comes after.
+                if (mEosOnFrame && it->first == mEosTs) {
+                    frameEos = true;
+                    mEosOnFrame = false;
+                } else if (eos && !mEosPendingEmpty) {
+                    frameEos = true;
+                }
                 mInFlight.erase(it);
+                mDelivering++;
                 found = true;
             }
             csdOut = std::move(mCsd);
         }
         if (found) {
+            if (verboseLog() || frameEos) {
+                ALOGI("done frame %llu ts %lld len %zu eos %d", (unsigned long long)frameIndex,
+                      (long long)ts, len, frameEos);
+            }
             std::shared_ptr<C2Buffer> buffer = createLinearBuffer(block, off, len);
             if (msg.buf.flags & OMX_BUFFERFLAG_SYNCFRAME) {
                 buffer->setInfo(std::make_shared<C2StreamPictureTypeMaskInfo::output>(
                         0u, C2Config::SYNC_FRAME));
             }
-            finish(frameIndex, [&buffer, &csdOut, eos](const std::unique_ptr<C2Work> &work) {
+            finish(frameIndex, [&buffer, &csdOut, frameEos](const std::unique_ptr<C2Work> &work) {
                 if (csdOut) {
                     work->worklets.front()->output.configUpdate.push_back(std::move(csdOut));
                 }
                 work->worklets.front()->output.flags =
-                        eos ? C2FrameData::FLAG_END_OF_STREAM : (C2FrameData::flags_t)0;
+                        frameEos ? C2FrameData::FLAG_END_OF_STREAM : (C2FrameData::flags_t)0;
                 work->worklets.front()->output.buffers.clear();
                 work->worklets.front()->output.buffers.push_back(buffer);
                 work->worklets.front()->output.ordinal = work->input.ordinal;
                 work->workletsProcessed = 1u;
             });
+            std::lock_guard<std::mutex> lock(mLock);
+            mDelivering--;
         } else {
             ALOGW("FBD ts %lld matched no in-flight frame; dropped", (long long)ts);
+        }
+    }
+
+    // Venus's EOS buffer (zero length, or the last frame flagged EOS) is what
+    // completes an empty EOS work: only now have all frames come out.
+    if (eos) {
+        bool pending = false;
+        uint64_t eosIndex = 0;
+        {
+            std::lock_guard<std::mutex> lock(mLock);
+            if (mEosPendingEmpty) {
+                pending = true;
+                eosIndex = mEosFrameIndex;
+                mEosPendingEmpty = false;
+            }
+        }
+        if (pending) {
+            finish(eosIndex, [](const std::unique_ptr<C2Work> &work) {
+                work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+                work->worklets.front()->output.buffers.clear();
+                work->worklets.front()->output.ordinal = work->input.ordinal;
+                work->workletsProcessed = 1u;
+            });
         }
     }
 
     // Give the slot straight back to the encoder unless we are tearing down.
     if (mStreaming && !mSignalledError) {
         if (!requeueOutput(slot)) {
-            ALOGE("failed to re-queue capture slot %u", slot);
+            ALOGE("failed to re-queue capture slot %u (eos %d, in flight %zu)", slot, eos,
+                  mInFlight.size());
         }
     }
 }
