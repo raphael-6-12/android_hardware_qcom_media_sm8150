@@ -57,9 +57,10 @@ namespace {
 constexpr char kStoreName[] = "default2";
 constexpr char kAvcEncoderName[] = "c2.sm8150.avc.encoder";
 constexpr char kHevcEncoderName[] = "c2.sm8150.hevc.encoder";
+constexpr char kVp8EncoderName[] = "c2.sm8150.vp8.encoder";
 
 bool isOurs(const C2String &name) {
-    return name == kAvcEncoderName || name == kHevcEncoderName;
+    return name == kAvcEncoderName || name == kHevcEncoderName || name == kVp8EncoderName;
 }
 
 // MediaCodecList stable-sorts codecs by rank (MediaCodecList.cpp:273) and
@@ -138,7 +139,8 @@ public:
         std::lock_guard<std::mutex> lock(mLock);
         if (mTraits.empty()) {
             for (const auto &entry : {std::make_pair(kAvcEncoderName, MEDIA_MIMETYPE_VIDEO_AVC),
-                                      std::make_pair(kHevcEncoderName, MEDIA_MIMETYPE_VIDEO_HEVC)}) {
+                                      std::make_pair(kHevcEncoderName, MEDIA_MIMETYPE_VIDEO_HEVC),
+                                      std::make_pair(kVp8EncoderName, MEDIA_MIMETYPE_VIDEO_VP8)}) {
                 auto traits = std::make_shared<C2Component::Traits>();
                 traits->name = entry.first;
                 traits->domain = C2Component::DOMAIN_VIDEO;

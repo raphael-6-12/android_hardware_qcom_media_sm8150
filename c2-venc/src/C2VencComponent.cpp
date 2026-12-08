@@ -55,11 +55,15 @@ bool verboseLog() {
 namespace {
 constexpr char COMPONENT_NAME_AVC[] = "c2.sm8150.avc.encoder";
 constexpr char COMPONENT_NAME_HEVC[] = "c2.sm8150.hevc.encoder";
+constexpr char COMPONENT_NAME_VP8[] = "c2.sm8150.vp8.encoder";
 // Spelled out rather than pulled from MediaDefs.h: they are the only symbols
 // we wanted from libstagefright_foundation, and a string literal is not worth
 // a shared-library dependency.
 constexpr char MIME_AVC[] = "video/avc";
 constexpr char MIME_HEVC[] = "video/hevc";
+constexpr char MIME_VP8[] = "video/x-vnd.on2.vp8";
+// msm_vidc frame quality range for CQ (HEVC only).
+constexpr uint32_t kDefaultQuality = 80;
 constexpr uint32_t kDefaultBitrate = 20000000;
 // venc_dev's own default is 29; the driver refuses much larger GOPs.
 constexpr uint32_t kMaxPFrames = 255;  // 20 Mbps, matches CamcorderProfile 1080p
@@ -69,15 +73,30 @@ constexpr uint32_t kMaxPFrames = 255;  // 20 Mbps, matches CamcorderProfile 1080
 // Interface
 // ---------------------------------------------------------------------------
 
+const char *componentName(C2VencComponent::Codec codec) {
+    switch (codec) {
+        case C2VencComponent::Codec::HEVC: return COMPONENT_NAME_HEVC;
+        case C2VencComponent::Codec::VP8: return COMPONENT_NAME_VP8;
+        case C2VencComponent::Codec::AVC:
+        default: return COMPONENT_NAME_AVC;
+    }
+}
+
+const char *componentMime(C2VencComponent::Codec codec) {
+    switch (codec) {
+        case C2VencComponent::Codec::HEVC: return MIME_HEVC;
+        case C2VencComponent::Codec::VP8: return MIME_VP8;
+        case C2VencComponent::Codec::AVC:
+        default: return MIME_AVC;
+    }
+}
+
 class C2VencComponent::IntfImpl : public SimpleInterface<void>::BaseParams {
 public:
     IntfImpl(const std::shared_ptr<C2ReflectorHelper> &helper, Codec codec)
-        : SimpleInterface<void>::BaseParams(helper,
-                                            codec == Codec::HEVC ? COMPONENT_NAME_HEVC
-                                                                 : COMPONENT_NAME_AVC,
+        : SimpleInterface<void>::BaseParams(helper, componentName(codec),
                                             C2Component::KIND_ENCODER,
-                                            C2Component::DOMAIN_VIDEO,
-                                            codec == Codec::HEVC ? MIME_HEVC : MIME_AVC),
+                                            C2Component::DOMAIN_VIDEO, componentMime(codec)),
           mCodec(codec) {
         noPrivateBuffers();
         noInputReferences();
@@ -129,6 +148,24 @@ public:
                              .withDefault(new C2StreamBitrateInfo::output(0u, kDefaultBitrate))
                              .withFields({C2F(mBitrate, value).inRange(4096, 160000000)})
                              .withSetter(Setter<decltype(*mBitrate)>::StrictValueWithNoDeps)
+                             .build());
+
+        // Venus does CQ for HEVC only (msm_venc rejects it for other codecs);
+        // the camera's HEIC path needs it.
+        std::vector<uint32_t> modes = {C2Config::BITRATE_CONST,
+                                                       C2Config::BITRATE_VARIABLE};
+        if (codec == Codec::HEVC) modes.push_back(C2Config::BITRATE_IGNORE);
+        addParameter(DefineParam(mBitrateMode, C2_PARAMKEY_BITRATE_MODE)
+                             .withDefault(new C2StreamBitrateModeTuning::output(
+                                     0u, C2Config::BITRATE_VARIABLE))
+                             .withFields({C2F(mBitrateMode, value).oneOf(modes)})
+                             .withSetter(Setter<decltype(*mBitrateMode)>::StrictValueWithNoDeps)
+                             .build());
+
+        addParameter(DefineParam(mQuality, C2_PARAMKEY_QUALITY)
+                             .withDefault(new C2StreamQualityTuning::output(0u, kDefaultQuality))
+                             .withFields({C2F(mQuality, value).inRange(0, 100)})
+                             .withSetter(Setter<decltype(*mQuality)>::StrictValueWithNoDeps)
                              .build());
 
         addParameter(
@@ -187,7 +224,18 @@ public:
         // Profile/level vocabulary differs per codec; the setter clamps to the
         // codec's own default so a wrong-codec value from a client cannot leak
         // through to venc_set_param().
-        if (codec == Codec::HEVC) {
+        if (codec == Codec::VP8) {
+            addParameter(
+                    DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+                            .withDefault(new C2StreamProfileLevelInfo::output(
+                                    0u, PROFILE_VP8_0, LEVEL_UNUSED))
+                            .withFields({
+                                    C2F(mProfileLevel, profile).oneOf({PROFILE_VP8_0}),
+                                    C2F(mProfileLevel, level).oneOf({LEVEL_UNUSED}),
+                            })
+                            .withSetter(Vp8ProfileLevelSetter)
+                            .build());
+        } else if (codec == Codec::HEVC) {
             addParameter(
                     DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
                             .withDefault(new C2StreamProfileLevelInfo::output(
@@ -259,6 +307,13 @@ public:
             me.set().height = oldMe.v.height;
         }
         return res;
+    }
+
+    static C2R Vp8ProfileLevelSetter(bool mayBlock, C2P<C2StreamProfileLevelInfo::output> &me) {
+        (void)mayBlock;
+        me.set().profile = PROFILE_VP8_0;
+        me.set().level = LEVEL_UNUSED;
+        return C2R::Ok();
     }
 
     static C2R ProfileLevelSetter(bool mayBlock, C2P<C2StreamProfileLevelInfo::output> &me,
@@ -349,6 +404,8 @@ public:
     uint32_t getWidth() const { return mSize->width; }
     uint32_t getHeight() const { return mSize->height; }
     uint32_t getBitrate() const { return mBitrate->value; }
+    C2Config::bitrate_mode_t getBitrateMode() const { return mBitrateMode->value; }
+    uint32_t getQuality() const { return mQuality->value; }
     float getFrameRate() const { return mFrameRate->value; }
     uint32_t getSyncFramePeriod() const { return mSyncFramePeriod->value; }
     std::shared_ptr<C2StreamColorAspectsInfo::input> getColorAspects() const {
@@ -367,6 +424,8 @@ private:
     std::shared_ptr<C2StreamPictureSizeInfo::input> mSize;
     std::shared_ptr<C2StreamFrameRateInfo::output> mFrameRate;
     std::shared_ptr<C2StreamBitrateInfo::output> mBitrate;
+    std::shared_ptr<C2StreamBitrateModeTuning::output> mBitrateMode;
+    std::shared_ptr<C2StreamQualityTuning::output> mQuality;
     std::shared_ptr<C2StreamSyncFrameIntervalTuning::output> mSyncFramePeriod;
     std::shared_ptr<C2StreamRequestSyncFrameTuning::output> mRequestSync;
     std::shared_ptr<C2StreamColorAspectsInfo::input> mColorAspects;
@@ -462,7 +521,12 @@ C2VencComponent::C2VencComponent(const char *name, c2_node_id_t id,
       mOutBufSize(0) {}
 
 OMX_VIDEO_CODINGTYPE C2VencComponent::omxCoding() const {
-    return mIntf->getCodec() == Codec::HEVC ? OMX_VIDEO_CodingHEVC : OMX_VIDEO_CodingAVC;
+    switch (mIntf->getCodec()) {
+        case Codec::HEVC: return OMX_VIDEO_CodingHEVC;
+        case Codec::VP8: return OMX_VIDEO_CodingVP8;
+        case Codec::AVC:
+        default: return OMX_VIDEO_CodingAVC;
+    }
 }
 
 C2VencComponent::~C2VencComponent() {
@@ -833,7 +897,10 @@ c2_status_t C2VencComponent::configureEngine() {
     // What the client configured (the interface setters raised the level to
     // what size, frame rate and bitrate need).
     const std::shared_ptr<C2StreamProfileLevelInfo::output> pl = mIntf->getProfileLevel();
-    if (mIntf->getCodec() == Codec::HEVC) {
+    if (mIntf->getCodec() == Codec::VP8) {
+        profileLevel.eProfile = OMX_VIDEO_VP8ProfileMain;
+        profileLevel.eLevel = OMX_VIDEO_VP8Level_Version0;
+    } else if (mIntf->getCodec() == Codec::HEVC) {
         profileLevel.eProfile = OMX_VIDEO_HEVCProfileMain;
         profileLevel.eLevel = hevcLevelToOmx(pl->level);
     } else {
@@ -881,8 +948,25 @@ c2_status_t C2VencComponent::configureEngine() {
     memset(&bitrate, 0, sizeof(bitrate));
     bitrate.nSize = sizeof(bitrate);
     bitrate.nPortIndex = 1;
-    bitrate.eControlRate = OMX_Video_ControlRateVariable;
-    bitrate.nTargetBitrate = mIntf->getBitrate();
+    switch (mIntf->getBitrateMode()) {
+        case C2Config::BITRATE_CONST:
+            bitrate.eControlRate = OMX_Video_ControlRateConstant;
+            bitrate.nTargetBitrate = mIntf->getBitrate();
+            break;
+        case C2Config::BITRATE_IGNORE:
+            // Constant quality: the engine sends the target as the frame
+            // quality (V4L2_CID_MPEG_VIDC_COMPRESSION_QUALITY, 0..100).
+            bitrate.eControlRate = OMX_Video_ControlRateConstantQuality;
+            bitrate.nTargetBitrate = mIntf->getQuality();
+            break;
+        case C2Config::BITRATE_VARIABLE:
+        default:
+            bitrate.eControlRate = OMX_Video_ControlRateVariable;
+            bitrate.nTargetBitrate = mIntf->getBitrate();
+            break;
+    }
+    ALOGI("rate control %d target %u", (int)bitrate.eControlRate,
+          (unsigned)bitrate.nTargetBitrate);
     if (!mDev->venc_set_param(&bitrate, OMX_IndexParamVideoBitrate)) {
         ALOGE("venc_set_param(bitrate) failed");
         return C2_CORRUPTED;
@@ -1607,7 +1691,7 @@ public:
 
 private:
     const char *name() const {
-        return mCodec == C2VencComponent::Codec::HEVC ? COMPONENT_NAME_HEVC : COMPONENT_NAME_AVC;
+        return componentName(mCodec);
     }
 
     std::shared_ptr<C2ReflectorHelper> mHelper;
@@ -1623,6 +1707,10 @@ std::unique_ptr<C2ComponentFactory> CreateC2VencFactory(
     if (name == COMPONENT_NAME_HEVC) {
         return std::make_unique<C2VencComponentFactory>(std::move(helper),
                                                         C2VencComponent::Codec::HEVC);
+    }
+    if (name == COMPONENT_NAME_VP8) {
+        return std::make_unique<C2VencComponentFactory>(std::move(helper),
+                                                        C2VencComponent::Codec::VP8);
     }
     return nullptr;
 }

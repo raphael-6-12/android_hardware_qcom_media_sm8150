@@ -39,7 +39,7 @@ struct C2VencComponent : public SimpleC2Component, public C2VencHost {
     // One component class, two codecs. venc_dev already handles both; the
     // only differences up here are the name, mime, profile/level vocabulary
     // and the OMX coding enum passed to venc_open().
-    enum class Codec { AVC, HEVC };
+    enum class Codec { AVC, HEVC, VP8 };
 
     C2VencComponent(const char *name, c2_node_id_t id,
                     const std::shared_ptr<IntfImpl> &intfImpl);
