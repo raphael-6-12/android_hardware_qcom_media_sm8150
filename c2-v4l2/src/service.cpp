@@ -33,9 +33,12 @@ static constexpr char kExtSeccompPolicyPath[] =
 
 static constexpr int kThreadCount = 8;
 
-// "default" and "software" belong to the QTI service, "default1" to Dolby and
-// "default2" to c2-venc; the compatibility matrix allows default[0-9]*.
-static constexpr char kInstanceName[] = "default3";
+// "default": with the QTI Codec2 service gone this is the vendor store the
+// framework prefers (CCodec/Codec2Client look up "default"). It answers the
+// ION usage mapping every codec client's linear buffers go through, which puts
+// the protected input of the .secure decoders on the secure heap. "software"
+// is the platform's, "default2" c2-venc's.
+static constexpr char kInstanceName[] = "default";
 
 // init only reports "received SIGSYS" for a seccomp kill; log the syscall.
 static void logSeccompKill(int sig, siginfo_t *info, void *) {

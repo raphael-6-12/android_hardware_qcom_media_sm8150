@@ -9,7 +9,7 @@
         <version>1.2</version>
         <interface>
             <name>IComponentStore</name>
-            <instance>default3</instance>
+            <instance>default</instance>
         </interface>
     </hal>
 </manifest>
