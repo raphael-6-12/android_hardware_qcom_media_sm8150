@@ -1169,6 +1169,18 @@ bool C2VencComponent::requeueOutput(uint32_t slot) {
 
 void C2VencComponent::process(const std::unique_ptr<C2Work> &work,
                               const std::shared_ptr<C2BlockPool> &pool) {
+    processWork(work, pool);
+    // SimpleC2Component parks work with workletsProcessed == 0 as pending
+    // until finish(); failed work never gets there, so return it now and
+    // CCodec reports the error (e.g. an input format the engine rejects)
+    // instead of the client hanging.
+    if (work->result != C2_OK && work->workletsProcessed == 0u) {
+        work->workletsProcessed = 1u;
+    }
+}
+
+void C2VencComponent::processWork(const std::unique_ptr<C2Work> &work,
+                                  const std::shared_ptr<C2BlockPool> &pool) {
     work->result = C2_OK;
     work->workletsProcessed = 0u;
     work->worklets.front()->output.flags = work->input.flags;

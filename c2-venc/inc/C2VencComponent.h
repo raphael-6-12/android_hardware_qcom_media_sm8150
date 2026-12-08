@@ -53,6 +53,10 @@ struct C2VencComponent : public SimpleC2Component, public C2VencHost {
     c2_status_t onFlush_sm() override;
     void process(const std::unique_ptr<C2Work> &work,
                  const std::shared_ptr<C2BlockPool> &pool) override;
+    // process() body; process() returns failed work at once so the client
+    // gets the error instead of waiting for output that never comes.
+    void processWork(const std::unique_ptr<C2Work> &work,
+                     const std::shared_ptr<C2BlockPool> &pool);
     c2_status_t drain(uint32_t drainMode,
                       const std::shared_ptr<C2BlockPool> &pool) override;
 
