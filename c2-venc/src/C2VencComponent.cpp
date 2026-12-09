@@ -11,6 +11,7 @@
 
 #include "C2VencComponent.h"
 
+#include <errno.h>
 #include <chrono>
 
 #include <inttypes.h>
@@ -553,10 +554,14 @@ c2_status_t C2VencComponent::openEngine() {
     // The engine takes the OMX coding enum, not a mime. OMX_VIDEO_CodingHEVC
     // selects V4L2_PIX_FMT_HEVC in venc_open(); the HEIC variant is not used.
     if (!mDev->venc_open(omxCoding())) {
-        ALOGE("venc_open failed");
+        // msm_vidc refuses a session it has no room for with ENOMEM, EBUSY or
+        // ENOTSUPP (524): MediaCodec reports C2_NO_MEMORY as
+        // ERROR_INSUFFICIENT_RESOURCE, anything else as a codec fault.
+        const int err = errno;
+        ALOGE("venc_open failed: errno %d", err);
         delete mDev;
         mDev = nullptr;
-        return C2_CORRUPTED;
+        return (err == ENOMEM || err == EBUSY || err == 524) ? C2_NO_MEMORY : C2_CORRUPTED;
     }
 
     mEngineOpened = true;
