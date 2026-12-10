@@ -570,19 +570,21 @@ c2_status_t C2VencComponent::openEngine() {
     // passes itself as the argument. Without this nothing ever dequeues a
     // finished buffer, so the output slots fill up and every subsequent frame
     // stalls. venc_set_message_thread_id() is what lets venc_close() join it.
+    // The thread reads handle->... off the host as soon as it runs, so the
+    // handle has to be in place before the thread exists.
+    handle = mDev;
     pthread_t tid;
     int r = pthread_create(&tid, nullptr, venc_dev::async_venc_message_thread,
                            static_cast<C2VencHost *>(this));
     if (r != 0) {
         ALOGE("failed to create the engine message thread: %d", r);
+        handle = nullptr;
         mDev->venc_close();
         mEngineOpened = false;
         delete mDev;
         mDev = nullptr;
         return C2_NO_MEMORY;
     }
-    // venc_dev reads handle->... off the host inside that thread.
-    handle = mDev;
     mDev->venc_set_message_thread_id(tid);
     mAsyncThreadRunning = true;
 
