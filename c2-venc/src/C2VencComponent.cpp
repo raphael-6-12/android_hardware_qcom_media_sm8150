@@ -163,6 +163,23 @@ public:
                              .withSetter(Setter<decltype(*mBitrateMode)>::StrictValueWithNoDeps)
                              .build());
 
+        // Temporal layering (MediaFormat "ts-schema", e.g. android.generic.3).
+        // The camera asks for it on high frame rate recordings so that a
+        // player or its slow motion editor can drop the upper layers; without
+        // it every P-frame is a reference and skipping frames breaks decoding.
+        // Venus does hier-P only, so B layers are refused.
+        if (codec != Codec::VP8) {
+            addParameter(
+                    DefineParam(mLayering, C2_PARAMKEY_TEMPORAL_LAYERING)
+                            .withDefault(C2StreamTemporalLayeringTuning::output::AllocShared(
+                                    0u, 0u, 0u, 0u))
+                            .withFields({C2F(mLayering, m.layerCount).inRange(0, kMaxLayers),
+                                         C2F(mLayering, m.bLayerCount).inRange(0, 0),
+                                         C2F(mLayering, m.bitrateRatios).inRange(0., 1.)})
+                            .withSetter(LayeringSetter)
+                            .build());
+        }
+
         addParameter(DefineParam(mQuality, C2_PARAMKEY_QUALITY)
                              .withDefault(new C2StreamQualityTuning::output(0u, kDefaultQuality))
                              .withFields({C2F(mQuality, value).inRange(0, 100)})
@@ -401,7 +418,26 @@ public:
         return C2R::Ok();
     }
 
+    static constexpr uint32_t kMaxLayers = 6;
+
+    static C2R LayeringSetter(bool mayBlock, C2P<C2StreamTemporalLayeringTuning::output> &me) {
+        (void)mayBlock;
+        if (me.v.m.layerCount > kMaxLayers) {
+            me.set().m.layerCount = kMaxLayers;
+        }
+        me.set().m.bLayerCount = 0;
+        // Ratios are cumulative: monotonic and within 0..1.
+        for (size_t ix = 0; ix < me.v.flexCount(); ++ix) {
+            me.set().m.bitrateRatios[ix] = c2_clamp(
+                    ix > 0 ? me.v.m.bitrateRatios[ix - 1] : 0.f, me.v.m.bitrateRatios[ix], 1.f);
+        }
+        return C2R::Ok();
+    }
+
     Codec getCodec() const { return mCodec; }
+    std::shared_ptr<C2StreamTemporalLayeringTuning::output> getLayering() const {
+        return mLayering;
+    }
     uint32_t getWidth() const { return mSize->width; }
     uint32_t getHeight() const { return mSize->height; }
     uint32_t getBitrate() const { return mBitrate->value; }
@@ -432,6 +468,7 @@ private:
     std::shared_ptr<C2StreamColorAspectsInfo::input> mColorAspects;
     std::shared_ptr<C2StreamColorAspectsInfo::output> mCodedColorAspects;
     std::shared_ptr<C2StreamProfileLevelInfo::output> mProfileLevel;
+    std::shared_ptr<C2StreamTemporalLayeringTuning::output> mLayering;
 };
 
 namespace {
@@ -977,6 +1014,31 @@ c2_status_t C2VencComponent::configureEngine() {
     if (!mDev->venc_set_param(&bitrate, OMX_IndexParamVideoBitrate)) {
         ALOGE("venc_set_param(bitrate) failed");
         return C2_CORRUPTED;
+    }
+
+    // Temporal layers (hier-P), before the engine starts: msm_venc only
+    // takes the maximum layer count while the session is idle.
+    const std::shared_ptr<C2StreamTemporalLayeringTuning::output> layering =
+            mIntf->getLayering();
+    if (layering && layering->m.layerCount > 1) {
+        OMX_VIDEO_PARAM_ANDROID_TEMPORALLAYERINGTYPE layers;
+        memset(&layers, 0, sizeof(layers));
+        layers.nSize = sizeof(layers);
+        layers.nPortIndex = 1;  // PORT_INDEX_OUT
+        layers.ePattern = OMX_VIDEO_AndroidTemporalLayeringPatternAndroid;
+        layers.nLayerCountMax = layering->m.layerCount;
+        layers.nBLayerCountMax = 0;
+        layers.nPLayerCountActual = layering->m.layerCount;
+        layers.nBLayerCountActual = 0;
+        // Bitrate ratios stay 0: the driver then picks its own split. (C2
+        // ratios are cumulative, the driver's per-layer controls are not.)
+        ALOGI("temporal layers %u (hier-P)", (unsigned)layering->m.layerCount);
+        if (!mDev->venc_set_param(&layers,
+                                (OMX_INDEXTYPE)OMX_IndexParamAndroidVideoTemporalLayering)) {
+            // Not fatal: the stream is still valid, only not layered.
+            ALOGW("venc_set_param(temporal layers %u) rejected",
+                  (unsigned)layering->m.layerCount);
+        }
     }
 
     // Color aspects for the VUI. C2Color and ColorAspects share their values.
