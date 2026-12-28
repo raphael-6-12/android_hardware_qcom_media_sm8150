@@ -82,11 +82,11 @@ struct Ctx {
    VkDevice dev = VK_NULL_HANDLE;
    VkQueue queue = VK_NULL_HANDLE;
    uint32_t family = 0;
-   // Per UBWC source format (0: NV12, 1: TP10): a Y'CbCr sampler must be
-   // immutable in its set layout, so each format has its own pipeline.
+   // Per UBWC source format (0: NV12, 1: TP10, 2: RGBA): a Y'CbCr sampler
+   // must be immutable in its set layout, so each format has its own pipeline.
    VkSamplerYcbcrConversion ycbcr[2] = {};
-   VkSampler sampler[2] = {};
-   Pipe linear, ubwc[2];
+   VkSampler sampler[3] = {};
+   Pipe linear, ubwc[3];
    VkCommandPool cmdPool = VK_NULL_HANDLE;
    VkCommandBuffer cmd = VK_NULL_HANDLE;
    VkFence fence = VK_NULL_HANDLE;
@@ -122,11 +122,14 @@ bool hasExt(const std::vector<VkExtensionProperties> &have, const char *e)
    return false;
 }
 
-// The UBWC formats the decoder hands over, as two-plane Y'CbCr formats.
-const VkFormat kUbwcFormat[2] = {VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-                                 VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16};
+// The UBWC formats the decoder hands over, as two-plane Y'CbCr formats, and
+// the RGBA that Adreno renders into an encoder Surface.
+constexpr int kUbwcRgba = 2;
+const VkFormat kUbwcFormat[3] = {VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                 VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+                                 VK_FORMAT_R8G8B8A8_UNORM};
 
-int ubwcKind(Fmt f) { return f == TP10 ? 1 : 0; }
+int ubwcKind(Fmt f) { return f == TP10 ? 1 : f == RGBA ? kUbwcRgba : 0; }
 
 // kind < 0: linear source buffer; else the UBWC format index.
 bool makePipe(Pipe &p, int kind)
@@ -202,10 +205,11 @@ void teardown()
       vkDestroyFence(g.dev, g.fence, nullptr);
       vkDestroyCommandPool(g.dev, g.cmdPool, nullptr);
       destroyPipe(g.linear);
-      for (int k = 0; k < 2; k++) {
+      for (int k = 0; k < 3; k++) {
          destroyPipe(g.ubwc[k]);
          vkDestroySampler(g.dev, g.sampler[k], nullptr);
-         vkDestroySamplerYcbcrConversion(g.dev, g.ycbcr[k], nullptr);
+         if (k < 2)
+            vkDestroySamplerYcbcrConversion(g.dev, g.ycbcr[k], nullptr);
       }
       vkDestroyDevice(g.dev, nullptr);
    }
@@ -319,6 +323,14 @@ bool init()
          ALOGW("no UBWC TP10 sampling; 10-bit sources stay unsupported");
       }
    }
+   {
+      VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+      sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+      sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      if (vkCreateSampler(g.dev, &sci, nullptr, &g.sampler[kUbwcRgba]) != VK_SUCCESS ||
+          !makePipe(g.ubwc[kUbwcRgba], kUbwcRgba))
+         ALOGW("no UBWC RGBA sampling; compressed RGBA sources stay unsupported");
+   }
 
    if (!makePipe(g.linear, -1))
       return false;
@@ -402,19 +414,20 @@ bool makeBuffer(int fd, Import &i)
 // An NV12 surface as a two-plane image. UBWC (Venus layout: metadata then
 // data per plane, offsets at the metadata, as Turnip's QCOM_COMPRESSED
 // explicit layout expects) gets a raw Y'CbCr view for sampling; linear is a
-// copy target.
+// copy target. A UBWC RGBA source is one such plane, sampled as it is.
 bool makeNv12Image(const Surf &s, bool ubwc, VkImageUsageFlags usage, Import &i)
 {
    const int kind = ubwcKind(s.fmt);
+   const uint32_t planes = kind == kUbwcRgba ? 1 : 2;
    VkSubresourceLayout pl[2] = {};
-   for (int p = 0; p < 2; p++) {
+   for (uint32_t p = 0; p < planes; p++) {
       pl[p].offset = s.off[p];
       pl[p].rowPitch = s.stride[p];
    }
    VkImageDrmFormatModifierExplicitCreateInfoEXT mod = {
       VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT};
    mod.drmFormatModifier = ubwc ? kModQcomCompressed : 0;  // 0: DRM_FORMAT_MOD_LINEAR
-   mod.drmFormatModifierPlaneCount = 2;
+   mod.drmFormatModifierPlaneCount = planes;
    mod.pPlaneLayouts = pl;
    VkExternalMemoryImageCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
                                           &mod, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
@@ -439,8 +452,9 @@ bool makeNv12Image(const Surf &s, bool ubwc, VkImageUsageFlags usage, Import &i)
       return true;
 
    VkSamplerYcbcrConversionInfo yi = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO, nullptr,
-                                      g.ycbcr[kind]};
-   VkImageViewCreateInfo vc = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &yi};
+                                      kind < 2 ? g.ycbcr[kind] : VK_NULL_HANDLE};
+   VkImageViewCreateInfo vc = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                               kind == kUbwcRgba ? nullptr : &yi};
    vc.image = i.image;
    vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
    vc.format = ic.format;
@@ -578,8 +592,10 @@ bool available()
 
 bool blit(const Blit &b)
 {
-   if (!available() || b.dst.ubwc || (b.src.ubwc && b.src.fmt != NV12 && b.src.fmt != TP10) ||
-       (b.src.fmt == TP10 && (!b.src.ubwc || g.ubwc[1].pipeline == VK_NULL_HANDLE)))
+   if (!available() || b.dst.ubwc ||
+       (b.src.ubwc && b.src.fmt != NV12 && b.src.fmt != TP10 && b.src.fmt != RGBA) ||
+       (b.src.fmt == TP10 && (!b.src.ubwc || g.ubwc[1].pipeline == VK_NULL_HANDLE)) ||
+       (b.src.ubwc && b.src.fmt == RGBA && g.ubwc[kUbwcRgba].pipeline == VK_NULL_HANDLE))
       return false;
    // Turnip can only tell TP10 from P010 UBWC by a pitch below 2 bytes per
    // pixel; at widths where Venus pads TP10 that far (<= 128, 193..256) the

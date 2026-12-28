@@ -2,7 +2,8 @@
  * GPU backend of the open-source libC2D2: one C2D blit as a Vulkan compute
  * dispatch (c2d2_vk.comp). Linear surfaces are imported as dma-buf storage
  * buffers; a UBWC NV12 source (the Venus decoder's output) is imported as a
- * DRM_FORMAT_MOD_QCOM_COMPRESSED image, which the CPU path cannot read.
+ * DRM_FORMAT_MOD_QCOM_COMPRESSED image, which the CPU path cannot read; so
+ * is a UBWC RGBA8888 source (Adreno's rendering into an encoder Surface).
  *
  * Needs a Vulkan driver with dma-buf and DRM-modifier import plus 8-bit
  * storage (Turnip); elsewhere available() is false and c2d2_oss.cpp uses
@@ -23,7 +24,7 @@ enum Fmt : uint32_t { RGBA, RGB565, NV12, NV21, I420, YV12, UYVY, YUYV, TP10 };
 
 struct Surf {
    Fmt fmt;
-   bool ubwc;       // source only, NV12/TP10: Venus UBWC layout, off[] = metadata planes
+   bool ubwc;       // source only, NV12/TP10/RGBA: UBWC layout, off[] = metadata planes
    bool full;       // BT.601 full range (YUV)
    bool swap;       // RGBA bytes R,G,B,A instead of A,B,G,R
    int fd;          // dma-buf holding every plane

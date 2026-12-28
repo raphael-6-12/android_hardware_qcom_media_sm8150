@@ -4,8 +4,9 @@
 // fully inside the region, bytes only at unaligned edges.
 //
 // Linear surfaces are byte arrays (8-bit storage). With -DSRC_UBWC the source
-// is a UBWC NV12 image sampled through an identity Y'CbCr conversion
-// (r = Cr, g = Y, b = Cb), which the hardware decompresses.
+// is a UBWC image, which the hardware decompresses: NV12 or TP10 sampled
+// through an identity Y'CbCr conversion (r = Cr, g = Y, b = Cb), or RGBA8888
+// (what Adreno renders into a video encoder's input Surface).
 //
 // After editing, regenerate both variants (from libc2d2/):
 //   glslangValidator -V --target-env vulkan1.2 --vn kC2dVkLinear -o c2d2_vk_linear.spv.h c2d2_vk.comp
@@ -48,9 +49,16 @@ bool isYuv(uint f) { return f >= NV12; }
 
 #ifdef SRC_UBWC
 vec4 fetch(ivec2 t) {
-    // Rounded to 8 bits: exact for NV12, round-to-nearest for 10-bit TP10.
-    vec3 c = floor(texture(uSrc, (vec2(t) + 0.5) / vec2(textureSize(uSrc, 0))).rgb * 255.0 + 0.5);
-    return vec4(c.g, c.b, c.r, 255.0);
+    // Rounded to 8 bits: exact for NV12 and RGBA, round-to-nearest for 10-bit TP10.
+    vec4 s = floor(texture(uSrc, (vec2(t) + 0.5) / vec2(textureSize(uSrc, 0))) * 255.0 + 0.5);
+    if (p.srcFmt == RGBA) {
+        // The image is R8G8B8A8 (bytes R,G,B,A, as C2D 8888_RGBA with SWAP_ENDIANNESS);
+        // without SWAP_ENDIANNESS the bytes are A,B,G,R.
+        vec4 c = (p.flags & SRC_SWAP) != 0u ? s : s.abgr;
+        if ((p.flags & SRC_OPAQUE) != 0u) return vec4(c.rgb, 255.0);
+        return c.a == 0.0 ? vec4(0.0) : c;
+    }
+    return vec4(s.g, s.b, s.r, 255.0);
 }
 #else
 uint rd(uint o) { return uint(sb[o]); }

@@ -9,8 +9,9 @@
  * UYVY, YUY2, RGBA8888 and RGB565; source crop, scaling to target_rect,
  * H/V mirror and 0/90/180/270 target rotation; UBWC NV12 and TP10 sources
  * (the Venus decoder's 8- and 10-bit output: the QTI decoder converts every
- * frame for ByteBuffer clients) on the GPU only. Draws are synchronous, so flush/finish/wait are
- * no-ops. UBWC targets, macrotile, linear TP10/P010 and masks return
+ * frame for ByteBuffer clients) and UBWC RGBA8888 sources (Adreno's rendering
+ * into a video encoder's input Surface) on the GPU only. Draws are
+ * synchronous, so flush/finish/wait are no-ops. UBWC targets, macrotile, linear TP10/P010 and masks return
  * C2D_STATUS_NOT_SUPPORTED. The GPU path reproduces the blob's 2D engine
  * (CSC matrices, chroma siting, alpha, sample positions); the libyuv fallback
  * uses libyuv's own maths and scaling positions, so the two can differ by a
@@ -159,7 +160,8 @@ bool ubwc(const Surface &s)
 }
 
 /* A UBWC source is accepted here only as NV12 or TP10 (the 10-bit decoder's
- * output), and only the GPU reads it.
+ * output) or RGBA8888 (Adreno's rendering into an encoder Surface), and only
+ * the GPU reads it.
  */
 bool supported(const Surface &s, bool isSource)
 {
@@ -167,8 +169,10 @@ bool supported(const Surface &s, bool isSource)
    if (f & kUnsupportedBits)
       return false;
    if (ubwc(s))
-      return isSource && s.kind == YUV &&
-             ((f & kFmtMask) == C2D_COLOR_FORMAT_420_NV12 || (f & kFmtMask) == C2D_COLOR_FORMAT_420_TP10);
+      return isSource &&
+             (s.kind == YUV ? ((f & kFmtMask) == C2D_COLOR_FORMAT_420_NV12 ||
+                               (f & kFmtMask) == C2D_COLOR_FORMAT_420_TP10)
+                            : (f & kFmtMask) == C2D_COLOR_FORMAT_8888_RGBA);
    switch (f & kFmtMask) {
    case C2D_COLOR_FORMAT_8888_RGBA:
    case C2D_COLOR_FORMAT_565_RGB:
